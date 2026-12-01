@@ -33,7 +33,7 @@ template <
     int TILE_N,
     int TILE_K,
     int NUM_THREADS,
-    bool HAS_ROPE,
+    RopeMode ROPE_MODE,
     bool IS_CAUSAL,
     typename SmemLayoutKMajor,
     typename SmemLayoutMNMajor,
@@ -50,9 +50,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     const Element* __restrict__ gV_ptr,          // (Total_Lk, H_kv, 64) [FP16]
     const int32_t* __restrict__ cu_seqlens_q,    // (B + 1,) [Int32]
     const int32_t* __restrict__ cu_seqlens_k,    // (B + 1,) [Int32]
-    const Element* __restrict__ gCos_ptr,        // (L_max, 64) [FP16] (nullptr if !HAS_ROPE)
-    const Element* __restrict__ gSin_ptr,        // (L_max, 64) [FP16] (nullptr if !HAS_ROPE)
-    const int32_t* __restrict__ offsets_ptr,     // (B,) [Int32] (nullptr if offset == 0)
+    const Element* __restrict__ gCosQ_ptr,       // (L_max, 64) [RoPE1D] or (Total_Lq, 64) [RoPE2D]
+    const Element* __restrict__ gSinQ_ptr,       // (L_max, 64) [RoPE1D] or (Total_Lq, 64) [RoPE2D]
+    const Element* __restrict__ gCosK_ptr,       // (L_max, 64) [RoPE1D] or (Total_Lk, 64) [RoPE2D]
+    const Element* __restrict__ gSinK_ptr,       // (L_max, 64) [RoPE1D] or (Total_Lk, 64) [RoPE2D]
+    const int32_t* __restrict__ offsets_ptr,     // (B,) [Int32] (nullptr if !RoPE1D or offset == 0)
     Element*       __restrict__ gO_ptr,          // (Total_Lq, H_q, 64) [FP16]
     float*         __restrict__ gLSE_ptr,        // (H_q, Total_Lq) [FP32] (nullable)
     int64_t q_stride_l,                          // scalar: int64
@@ -64,12 +66,15 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     int64_t o_stride_l,                          // scalar: int64
     int64_t o_stride_h,                          // scalar: int64
     int64_t total_lq,                            // scalar: int64
-    int64_t l_max,                               // scalar: int64
+    int64_t l_max_q,                             // scalar: int64
+    int64_t l_max_k,                             // scalar: int64
     int H_q,                                     // scalar: int
     int H_kv,                                    // scalar: int
     float scale                                  // scalar: float (1 / sqrt(64) = 0.125)
 ) {
     // 1. Varlen sequence bounds & coordinates
+    constexpr bool HAS_ROPE = (ROPE_MODE != RopeMode::None);
+
     const int block_q_idx = static_cast<int>(blockIdx.x);
     const int head_q_idx  = static_cast<int>(blockIdx.y);
     const int seq_idx     = static_cast<int>(blockIdx.z);
@@ -85,7 +90,7 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     const int k_end      = cu_seqlens_k[seq_idx + 1];
     const int lk_i       = k_end - k_start;
 
-    const int seq_offset = (offsets_ptr != nullptr) ? offsets_ptr[seq_idx] : 0;
+    const int seq_offset = (ROPE_MODE == RopeMode::RoPE1D && offsets_ptr != nullptr) ? offsets_ptr[seq_idx] : 0;
 
     const int q_start_row = block_q_idx * TILE_M;
     if (q_start_row >= lq_i) return;
@@ -113,9 +118,31 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
         ? (gLSE_ptr + static_cast<int64_t>(head_q_idx) * total_lq + q_start)
         : nullptr;
 
-    const Element* cos_seq_ptr  = HAS_ROPE ? (gCos_ptr + static_cast<int64_t>(seq_offset) * TILE_K) : nullptr;
-    const Element* sin_seq_ptr  = HAS_ROPE ? (gSin_ptr + static_cast<int64_t>(seq_offset) * TILE_K) : nullptr;
-    const int64_t  cos_rows     = HAS_ROPE ? (l_max - static_cast<int64_t>(seq_offset)) : 0;
+    const Element* cos_q_seq_ptr = nullptr;
+    const Element* sin_q_seq_ptr = nullptr;
+    const Element* cos_k_seq_ptr = nullptr;
+    const Element* sin_k_seq_ptr = nullptr;
+    int64_t cos_q_rows = 0;
+    int64_t cos_k_rows = 0;
+
+    if constexpr (ROPE_MODE == RopeMode::RoPE1D) {
+        const int64_t rope1d_off = static_cast<int64_t>(seq_offset) * TILE_K;
+        cos_q_seq_ptr = gCosQ_ptr + rope1d_off;
+        sin_q_seq_ptr = gSinQ_ptr + rope1d_off;
+        cos_k_seq_ptr = gCosK_ptr + rope1d_off;
+        sin_k_seq_ptr = gSinK_ptr + rope1d_off;
+        cos_q_rows    = l_max_q - static_cast<int64_t>(seq_offset);
+        cos_k_rows    = l_max_k - static_cast<int64_t>(seq_offset);
+    } else if constexpr (ROPE_MODE == RopeMode::RoPE2D) {
+        const int64_t rope2d_q_off = static_cast<int64_t>(q_start) * TILE_K;
+        const int64_t rope2d_k_off = static_cast<int64_t>(k_start) * TILE_K;
+        cos_q_seq_ptr = gCosQ_ptr + rope2d_q_off;
+        sin_q_seq_ptr = gSinQ_ptr + rope2d_q_off;
+        cos_k_seq_ptr = gCosK_ptr + rope2d_k_off;
+        sin_k_seq_ptr = gSinK_ptr + rope2d_k_off;
+        cos_q_rows    = static_cast<int64_t>(lq_i);
+        cos_k_rows    = static_cast<int64_t>(lk_i);
+    }
 
     // 2. Tensor & SMEM partitioning (16 KB dynamic SMEM split into two 8 KB buffers)
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -127,12 +154,14 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     Tensor sBuf1_V_mn = make_tensor(make_smem_ptr(sBuf1_ptr), SmemLayoutMNMajor{});
 
     // Strided THD GMEM tensors for current sequence and head
-    Tensor mQ   = make_tensor(make_gmem_ptr(q_base_ptr),  make_shape(lq_i, Int<TILE_K>{}),     make_stride(q_stride_l,   Int<1>{}));
-    Tensor mK   = make_tensor(make_gmem_ptr(k_base_ptr),  make_shape(lk_i, Int<TILE_K>{}),     make_stride(k_stride_l,   Int<1>{}));
-    Tensor mV   = make_tensor(make_gmem_ptr(v_base_ptr),  make_shape(lk_i, Int<TILE_K>{}),     make_stride(v_stride_l,   Int<1>{}));
-    Tensor mO   = make_tensor(make_gmem_ptr(o_base_ptr),  make_shape(lq_i, Int<TILE_K>{}),     make_stride(o_stride_l,   Int<1>{}));
-    Tensor mCos = make_tensor(make_gmem_ptr(cos_seq_ptr), make_shape(cos_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
-    Tensor mSin = make_tensor(make_gmem_ptr(sin_seq_ptr), make_shape(cos_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
+    Tensor mQ    = make_tensor(make_gmem_ptr(q_base_ptr),    make_shape(lq_i, Int<TILE_K>{}),       make_stride(q_stride_l,  Int<1>{}));
+    Tensor mK    = make_tensor(make_gmem_ptr(k_base_ptr),    make_shape(lk_i, Int<TILE_K>{}),       make_stride(k_stride_l,  Int<1>{}));
+    Tensor mV    = make_tensor(make_gmem_ptr(v_base_ptr),    make_shape(lk_i, Int<TILE_K>{}),       make_stride(v_stride_l,  Int<1>{}));
+    Tensor mO    = make_tensor(make_gmem_ptr(o_base_ptr),    make_shape(lq_i, Int<TILE_K>{}),       make_stride(o_stride_l,  Int<1>{}));
+    Tensor mCosQ = make_tensor(make_gmem_ptr(cos_q_seq_ptr), make_shape(cos_q_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
+    Tensor mSinQ = make_tensor(make_gmem_ptr(sin_q_seq_ptr), make_shape(cos_q_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
+    Tensor mCosK = make_tensor(make_gmem_ptr(cos_k_seq_ptr), make_shape(cos_k_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
+    Tensor mSinK = make_tensor(make_gmem_ptr(sin_k_seq_ptr), make_shape(cos_k_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
 
     // Slice Q and O tiles for current block
     Tensor gQ = local_tile(mQ, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
@@ -281,8 +310,8 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     // -------------------------------------------------------------------------------------
     g2r_load(tQgQ, rStage, tQpQ, q_in_bounds);
     if constexpr (HAS_ROPE) {
-        Tensor gCos_q = local_tile(mCos, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
-        Tensor gSin_q = local_tile(mSin, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
+        Tensor gCos_q = local_tile(mCosQ, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
+        Tensor gSin_q = local_tile(mSinQ, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
         g2r_load(thr_copy_g2r.partition_S(gCos_q), rCos, tQpQ, q_in_bounds);
         g2r_load(thr_copy_g2r.partition_S(gSin_q), rSin, tQpQ, q_in_bounds);
         apply_rope_reg();
@@ -300,8 +329,8 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
         Tensor gK_0 = local_tile(mK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
         g2r_load(thr_copy_g2r.partition_S(gK_0), rStage, tKpK, k0_in_bounds);
         if constexpr (HAS_ROPE) {
-            Tensor gCos_0 = local_tile(mCos, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
-            Tensor gSin_0 = local_tile(mSin, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
+            Tensor gCos_0 = local_tile(mCosK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
+            Tensor gSin_0 = local_tile(mSinK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
             g2r_load(thr_copy_g2r.partition_S(gCos_0), rCos, tKpK, k0_in_bounds);
             g2r_load(thr_copy_g2r.partition_S(gSin_0), rSin, tKpK, k0_in_bounds);
             apply_rope_reg();
@@ -404,8 +433,8 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
             Tensor gK_next = local_tile(mK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
             g2r_load(thr_copy_g2r.partition_S(gK_next), rStage, tKpK, next_k_in_bounds);
             if constexpr (HAS_ROPE) {
-                Tensor gCos_next = local_tile(mCos, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
-                Tensor gSin_next = local_tile(mSin, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
+                Tensor gCos_next = local_tile(mCosK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
+                Tensor gSin_next = local_tile(mSinK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
                 g2r_load(thr_copy_g2r.partition_S(gCos_next), rCos, tKpK, next_k_in_bounds);
                 g2r_load(thr_copy_g2r.partition_S(gSin_next), rSin, tKpK, next_k_in_bounds);
             }
@@ -463,9 +492,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     }
 }
 
-// Host launcher writing directly into preallocated o (and optional lse)
+// Internal host launcher parameterized by RopeMode
 
-void launch_fused_mha_varlen_fwd_into(
+namespace mha_fwd_detail {
+
+void launch_fused_mha_varlen_fwd_impl(
     const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
     const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
     const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
@@ -474,12 +505,15 @@ void launch_fused_mha_varlen_fwd_into(
     int64_t max_seqlen_q,                                    // scalar [int64]
     at::Tensor& o,                                           // (Total_Lq, H_q, 64) [FP16]
     const std::optional<at::Tensor>& lse_opt,                // (H_q, Total_Lq) [FP32] (optional)
-    const std::optional<at::Tensor>& cos,                    // (L_max, 64) [FP16] (optional)
-    const std::optional<at::Tensor>& sin,                    // (L_max, 64) [FP16] (optional)
+    RopeMode rope_mode,                                      // positional encoding dispatch mode
+    const std::optional<at::Tensor>& cos_q,                  // (L_max, 64) or (Total_Lq, 64) [FP16]
+    const std::optional<at::Tensor>& sin_q,                  // (L_max, 64) or (Total_Lq, 64) [FP16]
+    const std::optional<at::Tensor>& cos_k,                  // (Total_Lk, 64) [FP16] for RoPE2D
+    const std::optional<at::Tensor>& sin_k,                  // (Total_Lk, 64) [FP16] for RoPE2D
     bool is_causal,                                          // scalar [bool]
-    const std::optional<at::Tensor>& offsets                 // (B,) [Int32] (optional)
+    const std::optional<at::Tensor>& offsets                 // (B,) [Int32] (optional, RoPE1D only)
 ) {
-    // 1. Input validation
+    // 1. Input validation & alignment guards
     at::cuda::CUDAGuard device_guard(q.device());
 
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda() && o.is_cuda(), "q, k, v, o must be CUDA tensors");
@@ -514,7 +548,7 @@ void launch_fused_mha_varlen_fwd_into(
     TORCH_CHECK(v.size(0) == Total_Lk && v.size(1) == H_kv, "v shape must match k shape (Total_Lk, H_kv, 64)");
     TORCH_CHECK(H_q > 0 && H_kv > 0 && (H_q % H_kv == 0), "H_q must be positive and divisible by H_kv for GQA");
 
-    // Verify 128-bit vector alignment on strided THD tensors
+    // Verify 128-bit vector strides and 16-byte pointer alignment on strided THD tensors
     TORCH_CHECK(
         q.stride(2) == 1 && k.stride(2) == 1 && v.stride(2) == 1 && o.stride(2) == 1,
         "q, k, v, o last dimension must have stride 1"
@@ -526,6 +560,13 @@ void launch_fused_mha_varlen_fwd_into(
         (o.stride(0) % 8 == 0) && (o.stride(1) % 8 == 0),
         "q, k, v, o token and head strides must be multiples of 8 for 128-bit vector access"
     );
+    TORCH_CHECK(
+        (q.numel() == 0 || is_aligned_16(q.data_ptr<at::Half>())) &&
+        (k.numel() == 0 || is_aligned_16(k.data_ptr<at::Half>())) &&
+        (v.numel() == 0 || is_aligned_16(v.data_ptr<at::Half>())) &&
+        (o.numel() == 0 || is_aligned_16(o.data_ptr<at::Half>())),
+        "q, k, v, o data pointers must be 16-byte aligned for 128-bit vector access"
+    );
 
     const bool has_lse = lse_opt.has_value();
     if (has_lse) {
@@ -535,24 +576,66 @@ void launch_fused_mha_varlen_fwd_into(
         TORCH_CHECK(lse_opt->dim() == 2 && lse_opt->size(0) == H_q && lse_opt->size(1) == Total_Lq, "lse must have shape (H_q, Total_Lq)");
     }
 
-    const bool has_cos = cos.has_value();
-    const bool has_sin = sin.has_value();
-    TORCH_CHECK(has_cos == has_sin, "cos and sin must either both be provided or both be None");
+    using Element = cutlass::half_t;
+    const Element* cos_q_ptr = nullptr;
+    const Element* sin_q_ptr = nullptr;
+    const Element* cos_k_ptr = nullptr;
+    const Element* sin_k_ptr = nullptr;
+    int64_t l_max_q = 0;
+    int64_t l_max_k = 0;
 
-    const bool has_rope = has_cos;
-    int64_t l_max = 0;
-    if (has_rope) {
-        TORCH_CHECK(cos->is_cuda() && sin->is_cuda(), "cos and sin must be CUDA tensors");
-        TORCH_CHECK(cos->device() == q.device() && sin->device() == q.device(), "cos and sin must reside on the same device as q");
-        TORCH_CHECK(cos->is_contiguous() && sin->is_contiguous(), "cos and sin must be contiguous");
-        TORCH_CHECK(cos->scalar_type() == at::kHalf && sin->scalar_type() == at::kHalf, "cos and sin must be float16");
-        TORCH_CHECK(cos->dim() == 2 && sin->dim() == 2, "cos and sin must be 2D tensors (L_max, 64)");
-        TORCH_CHECK(cos->size(1) == 64 && sin->size(1) == 64, "cos and sin last dimension must be 64");
-        TORCH_CHECK(cos->size(0) == sin->size(0), "cos and sin must have matching L_max");
+    auto validate_rope_table = [&](const at::Tensor& t, const char* name) {
+        TORCH_CHECK(t.is_cuda() && t.device() == q.device(), name, " must be a CUDA tensor on the same device as q");
+        TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
+        TORCH_CHECK(t.scalar_type() == at::kHalf, name, " must be float16");
+        TORCH_CHECK(t.dim() == 2 && t.size(1) == 64, name, " must be a 2D tensor of shape (L, 64)");
+        TORCH_CHECK(t.numel() == 0 || is_aligned_16(t.data_ptr<at::Half>()), name, " data pointer must be 16-byte aligned");
+    };
+
+    if (rope_mode == RopeMode::RoPE1D) {
+        TORCH_CHECK(cos_q.has_value() && sin_q.has_value(), "cos and sin must both be provided for RoPE1D");
+        TORCH_CHECK(!cos_k.has_value() && !sin_k.has_value(), "cos_k and sin_k must not be passed separately for RoPE1D");
+        validate_rope_table(*cos_q, "cos");
+        validate_rope_table(*sin_q, "sin");
+        TORCH_CHECK(cos_q->size(0) == sin_q->size(0), "cos and sin must have matching L_max");
         if (Total_Lq > 0 || Total_Lk > 0) {
-            TORCH_CHECK(cos->size(0) > 0, "cos and sin must have positive L_max for non-empty sequences");
+            TORCH_CHECK(cos_q->size(0) > 0, "cos and sin must have positive L_max for non-empty sequences");
         }
-        l_max = cos->size(0);
+        l_max_q   = cos_q->size(0);
+        l_max_k   = l_max_q;
+        cos_q_ptr = reinterpret_cast<const Element*>(cos_q->data_ptr<at::Half>());
+        sin_q_ptr = reinterpret_cast<const Element*>(sin_q->data_ptr<at::Half>());
+        cos_k_ptr = cos_q_ptr;
+        sin_k_ptr = sin_q_ptr;
+    } else if (rope_mode == RopeMode::RoPE2D) {
+        TORCH_CHECK(
+            cos_q.has_value() && sin_q.has_value() && cos_k.has_value() && sin_k.has_value(),
+            "cos_q, sin_q, cos_k, and sin_k must all be provided for RoPE2D"
+        );
+        TORCH_CHECK(!offsets.has_value(), "offsets is not supported in RoPE2D mode");
+        validate_rope_table(*cos_q, "cos_q");
+        validate_rope_table(*sin_q, "sin_q");
+        validate_rope_table(*cos_k, "cos_k");
+        validate_rope_table(*sin_k, "sin_k");
+        TORCH_CHECK(
+            cos_q->size(0) == Total_Lq && sin_q->size(0) == Total_Lq,
+            "cos_q and sin_q must have shape (Total_Lq, 64) for RoPE2D"
+        );
+        TORCH_CHECK(
+            cos_k->size(0) == Total_Lk && sin_k->size(0) == Total_Lk,
+            "cos_k and sin_k must have shape (Total_Lk, 64) for RoPE2D"
+        );
+        l_max_q   = Total_Lq;
+        l_max_k   = Total_Lk;
+        cos_q_ptr = reinterpret_cast<const Element*>(cos_q->data_ptr<at::Half>());
+        sin_q_ptr = reinterpret_cast<const Element*>(sin_q->data_ptr<at::Half>());
+        cos_k_ptr = reinterpret_cast<const Element*>(cos_k->data_ptr<at::Half>());
+        sin_k_ptr = reinterpret_cast<const Element*>(sin_k->data_ptr<at::Half>());
+    } else {
+        TORCH_CHECK(
+            !cos_q.has_value() && !sin_q.has_value() && !cos_k.has_value() && !sin_k.has_value(),
+            "RoPE tables must be omitted when RopeMode::None is active"
+        );
     }
 
     const bool has_offsets = offsets.has_value();
@@ -563,7 +646,7 @@ void launch_fused_mha_varlen_fwd_into(
         TORCH_CHECK(offsets->dim() == 1 && offsets->size(0) == B, "offsets must be a 1D tensor of shape (B,)");
     }
 
-    // 2. Kernel launch setup
+    // Empty / zero-grid early return
     if (Total_Lq == 0 || max_seqlen_q <= 0 || B <= 0) {
         if (Total_Lq > 0) {
             o.zero_();
@@ -574,12 +657,13 @@ void launch_fused_mha_varlen_fwd_into(
         return;
     }
 
-    using Element = cutlass::half_t;
+    // 2. Kernel launch setup (16 KB SMEM <= 48 KB SM75 default opt-in threshold)
     constexpr int TILE_M      = 64;
     constexpr int TILE_N      = 64;
     constexpr int TILE_K      = 64;
     constexpr int NUM_THREADS = 128;
     constexpr int smem_size   = 2 * TILE_M * TILE_K * static_cast<int>(sizeof(Element)); // 16 KB
+    static_assert(smem_size <= 65536, "SM75 dynamic SMEM exceeds 64 KB cap");
     const float scale         = 1.0f / std::sqrt(static_cast<float>(TILE_K));
 
     const int64_t num_q_blocks = (max_seqlen_q + TILE_M - 1) / TILE_M;
@@ -621,9 +705,7 @@ void launch_fused_mha_varlen_fwd_into(
     const Element* v_ptr       = reinterpret_cast<const Element*>(v.data_ptr<at::Half>());
     const int32_t* cu_q_ptr    = cu_seqlens_q.data_ptr<int32_t>();
     const int32_t* cu_k_ptr    = cu_seqlens_k.data_ptr<int32_t>();
-    const Element* cos_ptr     = has_rope ? reinterpret_cast<const Element*>(cos->data_ptr<at::Half>()) : nullptr;
-    const Element* sin_ptr     = has_rope ? reinterpret_cast<const Element*>(sin->data_ptr<at::Half>()) : nullptr;
-    const int32_t* offsets_ptr = has_offsets ? offsets->data_ptr<int32_t>() : nullptr;
+    const int32_t* offsets_ptr = (rope_mode == RopeMode::RoPE1D && has_offsets) ? offsets->data_ptr<int32_t>() : nullptr;
     Element*       o_ptr       = reinterpret_cast<Element*>(o.data_ptr<at::Half>());
     float*         lse_ptr     = has_lse ? lse_opt->data_ptr<float>() : nullptr;
 
@@ -637,9 +719,9 @@ void launch_fused_mha_varlen_fwd_into(
     const int64_t o_stride_h = o.stride(1);
 
     {
-        auto launch_fwd = [&](auto has_rope_tag, auto is_causal_tag) {
-            constexpr bool kHasRope  = decltype(has_rope_tag)::value;
-            constexpr bool kIsCausal = decltype(is_causal_tag)::value;
+        auto launch_fwd = [&](auto rope_mode_tag, auto is_causal_tag) {
+            constexpr RopeMode kRopeMode = decltype(rope_mode_tag)::value;
+            constexpr bool     kIsCausal = decltype(is_causal_tag)::value;
 
             kernel_fused_mha_varlen_fwd<
                 Element,
@@ -647,7 +729,7 @@ void launch_fused_mha_varlen_fwd_into(
                 TILE_N,
                 TILE_K,
                 NUM_THREADS,
-                kHasRope,
+                kRopeMode,
                 kIsCausal,
                 SmemLayoutKMajor,
                 SmemLayoutMNMajor,
@@ -663,8 +745,10 @@ void launch_fused_mha_varlen_fwd_into(
                 v_ptr,
                 cu_q_ptr,
                 cu_k_ptr,
-                cos_ptr,
-                sin_ptr,
+                cos_q_ptr,
+                sin_q_ptr,
+                cos_k_ptr,
+                sin_k_ptr,
                 offsets_ptr,
                 o_ptr,
                 lse_ptr,
@@ -677,7 +761,8 @@ void launch_fused_mha_varlen_fwd_into(
                 o_stride_l,
                 o_stride_h,
                 Total_Lq,
-                l_max,
+                l_max_q,
+                l_max_k,
                 static_cast<int>(H_q),
                 static_cast<int>(H_kv),
                 scale
@@ -685,20 +770,75 @@ void launch_fused_mha_varlen_fwd_into(
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         };
 
-        if (has_rope) {
+        auto dispatch_causal = [&](auto rope_mode_tag) {
             if (is_causal) {
-                launch_fwd(std::true_type{}, std::true_type{});
+                launch_fwd(rope_mode_tag, std::true_type{});
             } else {
-                launch_fwd(std::true_type{}, std::false_type{});
+                launch_fwd(rope_mode_tag, std::false_type{});
             }
-        } else {
-            if (is_causal) {
-                launch_fwd(std::false_type{}, std::true_type{});
-            } else {
-                launch_fwd(std::false_type{}, std::false_type{});
-            }
+        };
+
+        switch (rope_mode) {
+            case RopeMode::None:
+                dispatch_causal(std::integral_constant<RopeMode, RopeMode::None>{});
+                break;
+            case RopeMode::RoPE1D:
+                dispatch_causal(std::integral_constant<RopeMode, RopeMode::RoPE1D>{});
+                break;
+            case RopeMode::RoPE2D:
+                dispatch_causal(std::integral_constant<RopeMode, RopeMode::RoPE2D>{});
+                break;
         }
     }
+}
+
+} // namespace mha_fwd_detail
+
+// Host launchers writing directly into preallocated o (and optional lse)
+
+void launch_fused_mha_varlen_fwd_into(
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_q,                                    // scalar [int64]
+    at::Tensor& o,                                           // (Total_Lq, H_q, 64) [FP16]
+    const std::optional<at::Tensor>& lse_opt,                // (H_q, Total_Lq) [FP32] (optional)
+    const std::optional<at::Tensor>& cos,                    // (L_max, 64) [FP16] (optional)
+    const std::optional<at::Tensor>& sin,                    // (L_max, 64) [FP16] (optional)
+    bool is_causal,                                          // scalar [bool]
+    const std::optional<at::Tensor>& offsets                 // (B,) [Int32] (optional)
+) {
+    TORCH_CHECK(cos.has_value() == sin.has_value(), "cos and sin must either both be provided or both be None");
+    const RopeMode rope_mode = cos.has_value() ? RopeMode::RoPE1D : RopeMode::None;
+    mha_fwd_detail::launch_fused_mha_varlen_fwd_impl(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+        o, lse_opt, rope_mode, cos, sin, std::nullopt, std::nullopt,
+        is_causal, offsets
+    );
+}
+
+void launch_fused_mha_varlen_rope2d_fwd_into(
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_q,                                    // scalar [int64]
+    at::Tensor& o,                                           // (Total_Lq, H_q, 64) [FP16]
+    const std::optional<at::Tensor>& lse_opt,                // (H_q, Total_Lq) [FP32] (optional)
+    const at::Tensor& cos_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,                                 // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,                                 // (Total_Lk, 64) [FP16]
+    bool is_causal                                           // scalar [bool]
+) {
+    mha_fwd_detail::launch_fused_mha_varlen_fwd_impl(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+        o, lse_opt, RopeMode::RoPE2D, cos_q, sin_q, cos_k, sin_k,
+        is_causal, std::nullopt
+    );
 }
 
 // Public host wrapper for fused_mha_varlen_fwd.
@@ -726,6 +866,37 @@ std::tuple<at::Tensor, at::Tensor> fused_mha_varlen_fwd(
     launch_fused_mha_varlen_fwd_into(
         q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
         o, lse, cos, sin, is_causal, offsets
+    );
+
+    return std::make_tuple(o, lse);
+}
+
+// Public host wrapper for fused_mha_varlen_rope2d_fwd.
+// Returns (o: (Total_Lq, H_q, 64) [FP16], lse: (H_q, Total_Lq) [FP32]).
+
+std::tuple<at::Tensor, at::Tensor> fused_mha_varlen_rope2d_fwd(
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_q,                                    // scalar [int64]
+    const at::Tensor& cos_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,                                 // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,                                 // (Total_Lk, 64) [FP16]
+    bool is_causal                                           // scalar [bool]
+) {
+    TORCH_CHECK(q.dim() == 3, "q must be a 3D tensor (Total_Lq, H_q, 64)");
+    const int64_t Total_Lq = q.size(0);
+    const int64_t H_q      = q.size(1);
+
+    at::Tensor o   = torch::empty({Total_Lq, H_q, 64}, q.options());
+    at::Tensor lse = torch::empty({H_q, Total_Lq}, q.options().dtype(at::kFloat));
+
+    launch_fused_mha_varlen_rope2d_fwd_into(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+        o, lse, cos_q, sin_q, cos_k, sin_k, is_causal
     );
 
     return std::make_tuple(o, lse);

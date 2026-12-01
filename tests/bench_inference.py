@@ -1,4 +1,4 @@
-"""Inference (Paged Decode L=1 & End-to-End Prefill+Generation) speed and E2E VRAM benchmark (v2 Eager vs torch.compile Baseline)."""
+"""Inference (Paged Decode L=1 & End-to-End Prefill+Generation) speed and E2E VRAM benchmark."""
 
 import argparse
 import gc
@@ -36,9 +36,9 @@ from tests.utils import (
 )
 from varlen_transformer import (
     HAS_CUDA_EXT,
-    BatchedFlashGQABaselineSpeed,
-    RotaryPositionalEmbedding,
-    VarlenFlashGQA,
+    RoPE1D,
+    SDPACausalDecoderAttention1D,
+    VarlenCausalDecoderAttention1D,
     VarlenKVCache,
     varlen_flash_decode,
 )
@@ -120,8 +120,8 @@ def _save_inference_plot(
     t_var = [r["varlen_dec_ms"] for r in skewed_rows]
     if has_comp_dec:
         t_base = [r["batched_comp_ms"] for r in skewed_rows]
-        ax1.bar([i - w2 / 2 for i in x_idx], t_base, w2, label="Batched SDPA + Compile (Base)", color="#e63946")
-        ax1.bar([i + w2 / 2 for i in x_idx], t_var, w2, label="Varlen Paged Eager (Ours v2)", color="#2a9d8f")
+        ax1.bar([i - w2 / 2 for i in x_idx], t_base, w2, label="SDPA + torch.compile (Base)", color="#e63946")
+        ax1.bar([i + w2 / 2 for i in x_idx], t_var, w2, label="Varlen Paged Eager (Ours)", color="#2a9d8f")
         for i, r in enumerate(skewed_rows):
             sp = r.get("speedup_vs_comp", 1.0)
             ax1.annotate(
@@ -133,11 +133,11 @@ def _save_inference_plot(
                 fontsize=7.5,
                 fontweight="bold",
             )
-        ax1.set_title("Part A: Paged Decode L_q=1 Latency vs Compiled Baseline (Lower is Better)")
+        ax1.set_title("Part A: Paged Decode L_q=1 Latency vs Compiled SDPA (Lower is Better)")
     else:
         t_base = [r["batched_dec_ms"] for r in skewed_rows]
-        ax1.bar([i - w2 / 2 for i in x_idx], t_base, w2, label="Batched SDPA (Eager)", color="#6c757d")
-        ax1.bar([i + w2 / 2 for i in x_idx], t_var, w2, label="Varlen Paged Eager (Ours v2)", color="#0d6efd")
+        ax1.bar([i - w2 / 2 for i in x_idx], t_base, w2, label="SDPA (Eager)", color="#6c757d")
+        ax1.bar([i + w2 / 2 for i in x_idx], t_var, w2, label="Varlen Paged Eager (Ours)", color="#0d6efd")
         for i, r in enumerate(skewed_rows):
             sp = r.get("speedup_eager", 1.0)
             ax1.annotate(
@@ -166,13 +166,13 @@ def _save_inference_plot(
         v_tpot = [r["varlen_tpot_ms"] for r in e2e_results]
         if has_comp_e2e:
             b_tpot = [r["batched_comp_tpot_ms"] for r in e2e_results]
-            ax2.set_title("Part B: E2E Generation TPOT (ms/token) vs Compiled Baseline")
+            ax2.set_title("Part B: E2E Generation TPOT (ms/token) vs Compiled SDPA")
         else:
             b_tpot = [r["batched_tpot_ms"] for r in e2e_results]
             ax2.set_title("Part B: E2E Generation TPOT (ms/token) [Eager]")
 
         ax2.bar([i - w2 / 2 for i in e_idx], b_tpot, w2, label="Baseline (Batched SDPA)", color="#e63946")
-        ax2.bar([i + w2 / 2 for i in e_idx], v_tpot, w2, label="Varlen Fused Eager (Ours v2)", color="#2a9d8f")
+        ax2.bar([i + w2 / 2 for i in e_idx], v_tpot, w2, label="Varlen Attention (Eager)", color="#2a9d8f")
         for i in e_idx:
             sp = b_tpot[i] / max(v_tpot[i], 1e-6)
             ax2.annotate(
@@ -193,13 +193,13 @@ def _save_inference_plot(
         v_e2e = [r["varlen_e2e_ms"] for r in e2e_results]
         if has_comp_e2e:
             b_e2e = [r["batched_comp_e2e_ms"] for r in e2e_results]
-            ax3.set_title("Part B: Total E2E Latency (Prefill + Gen) vs Compiled Baseline")
+            ax3.set_title("Part B: Total E2E Latency (Prefill + Gen) vs Compiled SDPA")
         else:
             b_e2e = [r["batched_e2e_ms"] for r in e2e_results]
             ax3.set_title("Part B: Total E2E Latency (Prefill + Gen) [Eager]")
 
         ax3.bar([i - w2 / 2 for i in e_idx], b_e2e, w2, label="Baseline (Batched SDPA)", color="#e63946")
-        ax3.bar([i + w2 / 2 for i in e_idx], v_e2e, w2, label="Varlen Fused Eager (Ours v2)", color="#2a9d8f")
+        ax3.bar([i + w2 / 2 for i in e_idx], v_e2e, w2, label="Varlen Attention (Eager)", color="#2a9d8f")
         for i in e_idx:
             sp = b_e2e[i] / max(v_e2e[i], 1e-6)
             ax3.annotate(
@@ -220,7 +220,7 @@ def _save_inference_plot(
         b_vram = [r["batched_vram_mb"] for r in e2e_results]
         v_vram = [r["varlen_vram_mb"] for r in e2e_results]
         ax4.bar([i - w2 / 2 for i in e_idx], b_vram, w2, label="Baseline (Batched Padded)", color="#f4a261")
-        ax4.bar([i + w2 / 2 for i in e_idx], v_vram, w2, label="Varlen Paged Eager (Ours v2)", color="#264653")
+        ax4.bar([i + w2 / 2 for i in e_idx], v_vram, w2, label="Varlen Paged Eager (Ours)", color="#264653")
         for i in e_idx:
             save_pct = (1.0 - v_vram[i] / max(b_vram[i], 1e-6)) * 100.0
             ax4.annotate(
@@ -264,8 +264,8 @@ def run_inference_benchmark(
     seed: int = 42,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
-    Run v2 Paged Decode L_q=1 microbenchmark and End-to-End Prefill + Generation benchmark:
-    Pure Eager C++ Fused Varlen (THD + Paged KV) vs Batched SDPA (+ torch.compile baseline).
+    Run Paged Decode L_q=1 microbenchmark and End-to-End Prefill + Generation benchmark:
+    Varlen Attention (THD + Paged KV) vs SDPA (+ torch.compile baseline).
     """
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU is required for inference benchmark.")
@@ -285,7 +285,7 @@ def run_inference_benchmark(
         all_lens.extend([128, 256, 512, 1024, 2048])
     max_table_len = max(all_lens) + gen_steps + 128
 
-    rope = RotaryPositionalEmbedding(head_dim, max_seq_len=max_table_len, device=dev) if use_rope else None
+    rope = RoPE1D(head_dim, max_seq_len=max_table_len, device=dev) if use_rope else None
     cos, sin = rope.get_cos_sin(device=dev, dtype=torch.float16) if rope is not None else (None, None)
 
     # =========================================================================
@@ -339,7 +339,7 @@ def run_inference_benchmark(
                     q_batched = torch.randn((B, num_heads_q, 1, head_dim), device=dev, dtype=torch.float16)
                     k_batched = torch.randn((B, num_heads_kv, aligned_max, head_dim), device=dev, dtype=torch.float16)
                     v_batched = torch.randn((B, num_heads_kv, aligned_max, head_dim), device=dev, dtype=torch.float16)
-                    q_batched_roped = rope(q_batched, offset=actual_max - 1) if rope is not None else q_batched
+                    q_batched_roped = rope.apply(q_batched, offset=actual_max - 1) if rope is not None else q_batched
                     k_batched_exp = _repeat_kv_batched(k_batched, rep_gqa)
                     v_batched_exp = _repeat_kv_batched(v_batched, rep_gqa)
 
@@ -484,23 +484,28 @@ def run_inference_benchmark(
 
     # =========================================================================
     # PART B: End-to-End Prefill (TTFT) + Generation (TPOT) + E2E Peak VRAM
-    # Comparison: Baseline (Batched SDPA + Compile) vs Varlen Fused Eager (v2)
+    # Comparison: Baseline (SDPA + Compile) vs VarlenCausalDecoderAttention1D (Eager)
     # =========================================================================
     print("\n" + "=" * 95)
-    print(f" PART B: End-to-End Prefill + {gen_steps}-Step Generation + Peak VRAM Benchmark (v2)")
+    print(f" PART B: End-to-End Prefill + {gen_steps}-Step Generation + Peak VRAM Benchmark")
     print(f" Config: H_q={num_heads_q}, H_kv={num_heads_kv}, embed_dim={embed_dim}")
-    print(" Comparing: Baseline (Batched SDPA + Compile) vs Varlen Fused Eager (C++ Linear + Paged KV)")
+    print(" Comparing: Baseline (SDPA + Compile) vs VarlenCausalDecoderAttention1D (Paged KV Eager)")
     print("=" * 95)
 
-    mod_varlen = VarlenFlashGQA(embed_dim, num_heads_q, num_heads_kv, rope=rope, bias=False).to(
+    mod_varlen = VarlenCausalDecoderAttention1D(embed_dim, num_heads_q, num_heads_kv).to(
         device=dev, dtype=torch.float16
     )
-    mod_batched = BatchedFlashGQABaselineSpeed(embed_dim, num_heads_q, num_heads_kv, rope=rope, bias=False).to(
+    mod_batched = SDPACausalDecoderAttention1D(embed_dim, num_heads_q, num_heads_kv).to(
         device=dev, dtype=torch.float16
     )
     mod_batched.load_state_dict(mod_varlen.state_dict())
 
-    mod_batched_comp = _compile_or_warn(mod_batched, "BatchedFlashGQA") if include_compile else None
+    compiled_batched_prefill = None
+    if include_compile:
+        def _c_batched_prefill(x_b):
+            return mod_batched.prefill(x_b, rope_1d=rope)
+
+        compiled_batched_prefill = _compile_or_warn(_c_batched_prefill, "SDPACausalDecoder_prefill")
 
     compiled_batched_step_fn = None
     if include_compile:
@@ -513,9 +518,9 @@ def run_inference_benchmark(
             q, k, v = qkv.split(
                 [mod_batched.num_heads_q, mod_batched.num_heads_kv, mod_batched.num_heads_kv], dim=1
             )
-            if mod_batched.rope is not None:
-                q = mod_batched.rope(q, offset=offset_t)
-                k = mod_batched.rope(k, offset=offset_t)
+            if rope is not None:
+                q = rope.apply(q, offset=offset_t)
+                k = rope.apply(k, offset=offset_t)
             k_all = torch.cat([past_k, k], dim=2)
             v_all = torch.cat([past_v, v], dim=2)
             k_exp = _repeat_kv_batched(k_all, rep_gqa)
@@ -600,20 +605,21 @@ def run_inference_benchmark(
             gc.collect()
             torch.cuda.empty_cache()
 
-            # PHASE 1: BASELINE (Batched SDPA) E2E
+            # PHASE 1: BASELINE (SDPA) E2E
             b_comp_ttft_ms: Optional[float] = None
             b_comp_tpot_ms: Optional[float] = None
             b_comp_e2e_ms: Optional[float] = None
-            has_batched_comp = mod_batched_comp is not None and compiled_batched_step_fn is not None
+            b_vram_mb = 0.0
+            has_batched_comp = compiled_batched_prefill is not None and compiled_batched_step_fn is not None
 
             if has_batched_comp:
                 def _batched_comp_ttft_fn():
                     with torch.no_grad():
-                        return mod_batched_comp(x_prefill_b, is_causal=True, use_cache=True)
+                        return compiled_batched_prefill(x_prefill_b)
 
                 def _batched_comp_e2e_fn():
                     with torch.no_grad():
-                        _, (past_k, past_v) = mod_batched_comp(x_prefill_b, is_causal=True, use_cache=True)
+                        _, (past_k, past_v) = compiled_batched_prefill(x_prefill_b)
                         for step in range(gen_steps):
                             _, past_k, past_v = compiled_batched_step_fn(
                                 x_step_b, past_k, past_v, step_masks[step], offset_tensors[step]
@@ -630,7 +636,7 @@ def run_inference_benchmark(
                 _, b_vram_mb = measure_peak_memory_mb(_batched_comp_e2e_fn)
 
                 with torch.no_grad():
-                    _, (init_b_k, init_b_v) = mod_batched_comp(x_prefill_b, is_causal=True, use_cache=True)
+                    _, (init_b_k, init_b_v) = compiled_batched_prefill(x_prefill_b)
 
                 def _batched_comp_gen_fn():
                     with torch.no_grad():
@@ -649,17 +655,17 @@ def run_inference_benchmark(
 
             def _batched_eager_ttft_fn():
                 with torch.no_grad():
-                    return mod_batched(x_prefill_b, is_causal=True, use_cache=True)
+                    return mod_batched.prefill(x_prefill_b, rope_1d=rope)
 
             def _batched_eager_e2e_fn():
                 with torch.no_grad():
-                    _, b_cache = mod_batched(x_prefill_b, is_causal=True, use_cache=True)
+                    _, b_cache = mod_batched.prefill(x_prefill_b, rope_1d=rope)
                     for step in range(gen_steps):
-                        _, b_cache = mod_batched(
+                        _, b_cache = mod_batched.decode(
                             x_step_b,
+                            b_cache,
+                            rope_1d=rope,
                             attn_mask=step_masks[step],
-                            kv_cache=b_cache,
-                            use_cache=True,
                             offset=offset_tensors[step],
                         )
                     return b_cache
@@ -673,17 +679,17 @@ def run_inference_benchmark(
                 _, b_vram_mb = measure_peak_memory_mb(_batched_eager_e2e_fn)
 
             with torch.no_grad():
-                _, init_b_eager_cache = mod_batched(x_prefill_b, is_causal=True, use_cache=True)
+                _, init_b_eager_cache = mod_batched.prefill(x_prefill_b, rope_1d=rope)
 
             def _batched_eager_gen_fn():
                 with torch.no_grad():
                     b_cache = init_b_eager_cache
                     for step in range(gen_steps):
-                        _, b_cache = mod_batched(
+                        _, b_cache = mod_batched.decode(
                             x_step_b,
+                            b_cache,
+                            rope_1d=rope,
                             attn_mask=step_masks[step],
-                            kv_cache=b_cache,
-                            use_cache=True,
                             offset=offset_tensors[step],
                         )
                     return b_cache
@@ -697,38 +703,33 @@ def run_inference_benchmark(
             gc.collect()
             torch.cuda.empty_cache()
 
-            # PHASE 2: VARLEN FUSED EAGER PREFILL + PAGED KV DECODE (v2)
+            # PHASE 2: VARLEN FUSED EAGER PREFILL + PAGED KV DECODE
             x_prefill_p = x_prefill_p_cpu.to(device=dev)
             x_step_p = x_step_p_cpu.to(device=dev)
             del x_prefill_p_cpu, x_step_p_cpu
 
             def _varlen_eager_ttft_fn():
                 with torch.no_grad():
-                    return mod_varlen(
+                    return mod_varlen.prefill(
                         x_prefill_p,
-                        cu_seqlens_q=cu_seqlens,
-                        max_seqlen_q=actual_max,
-                        max_seqlen_k=actual_max,
-                        is_causal=True,
-                        use_cache=True,
+                        cu_seqlens,
+                        max_seqlen=actual_max,
+                        rope_1d=rope,
                     )
 
             def _varlen_eager_e2e_fn():
                 with torch.no_grad():
-                    _, v_cache = mod_varlen(
+                    _, v_cache = mod_varlen.prefill(
                         x_prefill_p,
-                        cu_seqlens_q=cu_seqlens,
-                        max_seqlen_q=actual_max,
-                        max_seqlen_k=actual_max,
-                        is_causal=True,
-                        use_cache=True,
+                        cu_seqlens,
+                        max_seqlen=actual_max,
+                        rope_1d=rope,
                     )
                     for _ in range(gen_steps):
-                        _, v_cache = mod_varlen(
+                        _ = mod_varlen.decode(
                             x_step_p,
-                            kv_cache=v_cache,
-                            use_cache=True,
-                            decode=True,
+                            v_cache,
+                            rope_1d=rope,
                         )
                     return v_cache
 
@@ -740,13 +741,11 @@ def run_inference_benchmark(
             _, v_vram_mb = measure_peak_memory_mb(_varlen_eager_e2e_fn)
 
             with torch.no_grad():
-                _, init_v_eager_cache = mod_varlen(
+                _, init_v_eager_cache = mod_varlen.prefill(
                     x_prefill_p,
-                    cu_seqlens_q=cu_seqlens,
-                    max_seqlen_q=actual_max,
-                    max_seqlen_k=actual_max,
-                    is_causal=True,
-                    use_cache=True,
+                    cu_seqlens,
+                    max_seqlen=actual_max,
+                    rope_1d=rope,
                 )
                 # Ensure pool headroom covers gen_steps without resizing inside timed iterations
                 while (
@@ -771,10 +770,10 @@ def run_inference_benchmark(
                     init_v_eager_cache._seqlens_cpu = list(init_seqlens_cpu)
                     init_v_eager_cache.max_seqlen_k = init_max_seqlen_k
                     for _ in range(gen_steps):
-                        mod_varlen(
+                        mod_varlen.decode(
                             x_step_p,
-                            kv_cache=init_v_eager_cache,
-                            decode=True,
+                            init_v_eager_cache,
+                            rope_1d=rope,
                         )
                     return init_v_eager_cache
 
@@ -861,7 +860,7 @@ def run_inference_benchmark(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Inference benchmark for Pure Eager v2 VarlenFlashGQA vs torch.compile Baseline.")
+    parser = argparse.ArgumentParser(description="Inference benchmark for VarlenCausalDecoderAttention1D vs SDPA.")
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 8, 32, 64])
     parser.add_argument("--max-lens", type=int, nargs="+", default=[128, 256, 1024, 2048, 4096])
     parser.add_argument("--distributions", nargs="+", default=["skewed", "uniform"])

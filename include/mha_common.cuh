@@ -87,7 +87,20 @@ __device__ __forceinline__ float warp_reduce_sum_f32(float val) {
     return val;
 }
 
-// Non-interleaved RoPE helpers (first half [0..31] paired with second half [32..63])
+// Positional encoding dispatch mode for fused attention kernels
+enum class RopeMode : int {
+    None = 0,
+    RoPE1D = 1,
+    RoPE2D = 2,
+};
+
+// Host helper to verify 16-byte pointer alignment for 128-bit GMEM vectorized access
+inline bool is_aligned_16(const void* ptr) {
+    return (reinterpret_cast<std::uintptr_t>(ptr) % 16) == 0;
+}
+
+// Non-interleaved RoPE helpers (first half [0..31] paired with second half [32..63]).
+// Shared by 1D RoPE and 2D RoPE with channel mapping [Y(0..15), X(16..31), Y(32..47), X(48..63)].
 
 // Forward RoPE R(theta) on FP32 element pair:
 //   y0 = x0 * c0 - x1 * s0   (first half: d in [0..31])

@@ -54,6 +54,20 @@ def _preserve_symint(val: int) -> int:
     return int(val)
 
 
+def _is_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and hasattr(compiler, "is_compiling"):
+        return bool(compiler.is_compiling())
+    dynamo = getattr(torch, "_dynamo", None)
+    if dynamo is not None and hasattr(dynamo, "is_compiling"):
+        return bool(dynamo.is_compiling())
+    return False
+
+
+def _backend():
+    return torch.ops.varlen_transformer if _is_compiling() else _C_ext
+
+
 # =========================================================================================
 # FakeTensor / Meta Kernel Registrations (Compatibility for external export / tracing)
 # =========================================================================================
@@ -290,9 +304,158 @@ if HAS_CUDA_EXT and _register_fake is not None:
     ) -> torch.Tensor:
         return x.new_empty((x.shape[0], h_q * 64))
 
+    @_register_fake("varlen_transformer::fused_mha_varlen_rope2d_fwd")
+    def _fused_mha_varlen_rope2d_fwd_fake(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        cos_q: torch.Tensor,
+        sin_q: torch.Tensor,
+        cos_k: torch.Tensor,
+        sin_k: torch.Tensor,
+        is_causal: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        o = q.new_empty((q.shape[0], q.shape[1], 64))
+        lse = q.new_empty((q.shape[1], q.shape[0]), dtype=torch.float32)
+        return o, lse
+
+    @_register_fake("varlen_transformer::fused_mha_varlen_rope2d_bwd")
+    def _fused_mha_varlen_rope2d_bwd_fake(
+        do_grad: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        o: torch.Tensor,
+        lse: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_k: int,
+        cos_q: torch.Tensor,
+        sin_q: torch.Tensor,
+        cos_k: torch.Tensor,
+        sin_k: torch.Tensor,
+        is_causal: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+    @_register_fake("varlen_transformer::fused_vision_self_gqa_fwd")
+    def _fused_vision_self_gqa_fwd_fake(
+        x: torch.Tensor,
+        w_qkv: torch.Tensor,
+        w_out: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        h_q: int,
+        h_kv: int,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        save_for_bwd: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        total_l = x.shape[0]
+        out = x.new_empty((total_l, h_q * 64))
+        if not save_for_bwd:
+            empty = x.new_empty((0,))
+            return out, empty, empty, x.new_empty((0,), dtype=torch.float32)
+        qkv = x.new_empty((total_l, h_q + 2 * h_kv, 64))
+        attn_out = x.new_empty((total_l, h_q, 64))
+        lse = x.new_empty((h_q, total_l), dtype=torch.float32)
+        return out, qkv, attn_out, lse
+
+    @_register_fake("varlen_transformer::fused_vision_self_gqa_bwd")
+    def _fused_vision_self_gqa_bwd_fake(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        qkv: torch.Tensor,
+        attn_out: torch.Tensor,
+        lse: torch.Tensor,
+        w_qkv: torch.Tensor,
+        w_out: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        h_q: int,
+        h_kv: int,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        needs_dx: bool = True,
+        needs_dw_qkv: bool = True,
+        needs_dw_out: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dx = torch.empty_like(x) if needs_dx else x.new_empty((0,))
+        dw_qkv = torch.empty_like(w_qkv) if needs_dw_qkv else w_qkv.new_empty((0,))
+        dw_out = torch.empty_like(w_out) if needs_dw_out else w_out.new_empty((0,))
+        return dx, dw_qkv, dw_out
+
+    @_register_fake("varlen_transformer::fused_vision_sra_gqa_fwd")
+    def _fused_vision_sra_gqa_fwd_fake(
+        x: torch.Tensor,
+        x_sr: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv: torch.Tensor,
+        w_out: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        h_q: int,
+        h_kv: int,
+        cos_q: torch.Tensor,
+        sin_q: torch.Tensor,
+        cos_k: torch.Tensor,
+        sin_k: torch.Tensor,
+        save_for_bwd: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        total_lq = x.shape[0]
+        total_lk = x_sr.shape[0]
+        out = x.new_empty((total_lq, h_q * 64))
+        if not save_for_bwd:
+            empty_q = x.new_empty((0,))
+            empty_k = x_sr.new_empty((0,))
+            return out, empty_q, empty_k, empty_q, x.new_empty((0,), dtype=torch.float32)
+        q = x.new_empty((total_lq, h_q, 64))
+        kv = x_sr.new_empty((total_lk, 2 * h_kv, 64))
+        attn_out = x.new_empty((total_lq, h_q, 64))
+        lse = x.new_empty((h_q, total_lq), dtype=torch.float32)
+        return out, q, kv, attn_out, lse
+
+    @_register_fake("varlen_transformer::fused_vision_sra_gqa_bwd")
+    def _fused_vision_sra_gqa_bwd_fake(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        x_sr: torch.Tensor,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        attn_out: torch.Tensor,
+        lse: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv: torch.Tensor,
+        w_out: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_k: int,
+        h_q: int,
+        h_kv: int,
+        cos_q: torch.Tensor,
+        sin_q: torch.Tensor,
+        cos_k: torch.Tensor,
+        sin_k: torch.Tensor,
+        needs_dx: bool = True,
+        needs_dx_sr: bool = True,
+        needs_dw_q: bool = True,
+        needs_dw_kv: bool = True,
+        needs_dw_out: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        dx = torch.empty_like(x) if needs_dx else x.new_empty((0,))
+        dx_sr = torch.empty_like(x_sr) if needs_dx_sr else x_sr.new_empty((0,))
+        dw_q = torch.empty_like(w_q) if needs_dw_q else w_q.new_empty((0,))
+        dw_kv = torch.empty_like(w_kv) if needs_dw_kv else w_kv.new_empty((0,))
+        dw_out = torch.empty_like(w_out) if needs_dw_out else w_out.new_empty((0,))
+        return dx, dx_sr, dw_q, dw_kv, dw_out
+
 
 # =========================================================================================
-# Direct Eager Wrappers around varlen_transformer._C (Pure THD + Paged KV)
+# Direct Wrappers around varlen_transformer._C / torch.ops (Eager & torch.compile)
 # =========================================================================================
 
 def fused_mha_varlen_fwd(
@@ -307,15 +470,15 @@ def fused_mha_varlen_fwd(
     is_causal: bool = False,
     offsets: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Eager wrapper for varlen forward attention + optional fused RoPE (THD layout)."""
+    """Wrapper for varlen forward attention + optional fused 1D RoPE (THD layout)."""
     _require_cuda_ext()
-    return _C_ext.fused_mha_varlen_fwd(
+    return _backend().fused_mha_varlen_fwd(
         _ensure_strided_3d(q),
         _ensure_strided_3d(k),
         _ensure_strided_3d(v),
         cu_seqlens_q.contiguous(),
         cu_seqlens_k.contiguous(),
-        int(max_seqlen_q),
+        _preserve_symint(max_seqlen_q),
         _contiguous_or_none(cos),
         _contiguous_or_none(sin),
         bool(is_causal),
@@ -338,9 +501,9 @@ def fused_mha_varlen_bwd(
     sin: Optional[torch.Tensor] = None,
     is_causal: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Eager wrapper for varlen backward attention + optional fused RoPE (THD layout)."""
+    """Wrapper for varlen backward attention + optional fused 1D RoPE (THD layout)."""
     _require_cuda_ext()
-    return _C_ext.fused_mha_varlen_bwd(
+    return _backend().fused_mha_varlen_bwd(
         _ensure_strided_3d(do_grad),
         _ensure_strided_3d(q),
         _ensure_strided_3d(k),
@@ -350,9 +513,75 @@ def fused_mha_varlen_bwd(
         cu_seqlens_q.contiguous(),
         cu_seqlens_k.contiguous(),
         _contiguous_or_none(offsets),
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_k),
         _contiguous_or_none(cos),
         _contiguous_or_none(sin),
+        bool(is_causal),
+    )
+
+
+def fused_mha_varlen_rope2d_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cos_k: torch.Tensor,
+    sin_k: torch.Tensor,
+    is_causal: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Wrapper for varlen forward attention + fused per-token 2D RoPE (THD layout)."""
+    _require_cuda_ext()
+    return _backend().fused_mha_varlen_rope2d_fwd(
+        _ensure_strided_3d(q),
+        _ensure_strided_3d(k),
+        _ensure_strided_3d(v),
+        cu_seqlens_q.contiguous(),
+        cu_seqlens_k.contiguous(),
+        _preserve_symint(max_seqlen_q),
+        cos_q.contiguous(),
+        sin_q.contiguous(),
+        cos_k.contiguous(),
+        sin_k.contiguous(),
+        bool(is_causal),
+    )
+
+
+def fused_mha_varlen_rope2d_bwd(
+    do_grad: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    o: torch.Tensor,
+    lse: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_k: int,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cos_k: torch.Tensor,
+    sin_k: torch.Tensor,
+    is_causal: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Wrapper for varlen backward attention + fused per-token 2D RoPE (THD layout)."""
+    _require_cuda_ext()
+    return _backend().fused_mha_varlen_rope2d_bwd(
+        _ensure_strided_3d(do_grad),
+        _ensure_strided_3d(q),
+        _ensure_strided_3d(k),
+        _ensure_strided_3d(v),
+        _ensure_strided_3d(o),
+        lse.contiguous(),
+        cu_seqlens_q.contiguous(),
+        cu_seqlens_k.contiguous(),
+        _preserve_symint(max_seqlen_k),
+        cos_q.contiguous(),
+        sin_q.contiguous(),
+        cos_k.contiguous(),
+        sin_k.contiguous(),
         bool(is_causal),
     )
 
@@ -369,7 +598,7 @@ def prefill_to_paged_kv(
 ) -> None:
     """Copy packed THD K/V tensors into Paged KV pool and populate cache_seqlens."""
     _require_cuda_ext()
-    _C_ext.prefill_to_paged_kv(
+    _backend().prefill_to_paged_kv(
         _ensure_strided_3d(k),
         _ensure_strided_3d(v),
         cu_seqlens_k.contiguous(),
@@ -377,7 +606,7 @@ def prefill_to_paged_kv(
         v_cache,
         block_table.contiguous(),
         cache_seqlens,
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_k),
     )
 
 
@@ -391,7 +620,7 @@ def paged_kv_append(
 ) -> None:
     """Append 1 token per sequence into Paged KV pool and increment cache_seqlens."""
     _require_cuda_ext()
-    _C_ext.paged_kv_append(
+    _backend().paged_kv_append(
         _ensure_strided_3d(new_k),
         _ensure_strided_3d(new_v),
         k_cache,
@@ -413,15 +642,15 @@ def fused_mha_varlen_decode(
     offsets: Optional[torch.Tensor] = None,
     use_splitk: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Eager wrapper for Paged Varlen Flash Decoding (Lq = 1, (B, H_q, 64))."""
+    """Wrapper for Paged Varlen Flash Decoding (Lq = 1, (B, H_q, 64))."""
     _require_cuda_ext()
-    return _C_ext.fused_mha_varlen_decode(
+    return _backend().fused_mha_varlen_decode(
         _ensure_strided_3d(q),
         k_cache,
         v_cache,
         block_table.contiguous(),
         cache_seqlens.contiguous(),
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_k),
         _contiguous_or_none(cos),
         _contiguous_or_none(sin),
         _contiguous_or_none(offsets),
@@ -430,7 +659,7 @@ def fused_mha_varlen_decode(
 
 
 # =========================================================================================
-# PyTorch Autograd Functions & High-Level APIs (Pure Eager)
+# PyTorch Autograd Functions (Eager + torch.compile compatible via _backend())
 # =========================================================================================
 
 class _VarlenFlashAttentionFunc(torch.autograd.Function):
@@ -449,12 +678,21 @@ class _VarlenFlashAttentionFunc(torch.autograd.Function):
         is_causal: bool,
         offsets: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        o, lse = _C_ext.fused_mha_varlen_fwd(
-            q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, cos, sin, is_causal, offsets
+        o, lse = _backend().fused_mha_varlen_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            _preserve_symint(max_seqlen_q),
+            cos,
+            sin,
+            bool(is_causal),
+            offsets,
         )
         if any(ctx.needs_input_grad[:3]):
             ctx.save_for_backward(q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k, cos, sin, offsets)
-            ctx.max_seqlen_k = int(max_seqlen_k)
+            ctx.max_seqlen_k = _preserve_symint(max_seqlen_k)
             ctx.is_causal = bool(is_causal)
         return o
 
@@ -463,7 +701,7 @@ class _VarlenFlashAttentionFunc(torch.autograd.Function):
         if not any(ctx.needs_input_grad[:3]):
             return (None,) * 11
         q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k, cos, sin, offsets = ctx.saved_tensors
-        dq, dk, dv = _C_ext.fused_mha_varlen_bwd(
+        dq, dk, dv = _backend().fused_mha_varlen_bwd(
             _ensure_strided_3d(grad_o),
             q,
             k,
@@ -493,6 +731,81 @@ class _VarlenFlashAttentionFunc(torch.autograd.Function):
         )
 
 
+class _VarlenFlashAttention2DFunc(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        cos_q: torch.Tensor,
+        sin_q: torch.Tensor,
+        cos_k: torch.Tensor,
+        sin_k: torch.Tensor,
+        is_causal: bool,
+    ) -> torch.Tensor:
+        o, lse = _backend().fused_mha_varlen_rope2d_fwd(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            _preserve_symint(max_seqlen_q),
+            cos_q,
+            sin_q,
+            cos_k,
+            sin_k,
+            bool(is_causal),
+        )
+        if any(ctx.needs_input_grad[:3]):
+            ctx.save_for_backward(
+                q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k, cos_q, sin_q, cos_k, sin_k
+            )
+            ctx.max_seqlen_k = _preserve_symint(max_seqlen_k)
+            ctx.is_causal = bool(is_causal)
+        return o
+
+    @staticmethod
+    def backward(ctx, grad_o: torch.Tensor):
+        if not any(ctx.needs_input_grad[:3]):
+            return (None,) * 12
+        q, k, v, o, lse, cu_seqlens_q, cu_seqlens_k, cos_q, sin_q, cos_k, sin_k = ctx.saved_tensors
+        dq, dk, dv = _backend().fused_mha_varlen_rope2d_bwd(
+            _ensure_strided_3d(grad_o),
+            q,
+            k,
+            v,
+            o,
+            lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            ctx.max_seqlen_k,
+            cos_q,
+            sin_q,
+            cos_k,
+            sin_k,
+            ctx.is_causal,
+        )
+        return (
+            dq if ctx.needs_input_grad[0] else None,
+            dk if ctx.needs_input_grad[1] else None,
+            dv if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 class _VarlenFusedGQAFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -510,12 +823,12 @@ class _VarlenFusedGQAFunc(torch.autograd.Function):
         offsets: Optional[torch.Tensor],
     ) -> torch.Tensor:
         save_for_bwd = any(ctx.needs_input_grad[:3])
-        out, qkv, attn_out, lse = _C_ext.fused_gqa_varlen_fwd(
+        out, qkv, attn_out, lse = _backend().fused_gqa_varlen_fwd(
             x,
             w_qkv,
             w_out,
             cu_seqlens_q,
-            int(max_seqlen_q),
+            _preserve_symint(max_seqlen_q),
             int(h_q),
             int(h_kv),
             cos,
@@ -526,7 +839,7 @@ class _VarlenFusedGQAFunc(torch.autograd.Function):
         )
         if save_for_bwd:
             ctx.save_for_backward(x, w_qkv, w_out, qkv, attn_out, lse, cu_seqlens_q, cos, sin, offsets)
-            ctx.max_seqlen_q = int(max_seqlen_q)
+            ctx.max_seqlen_q = _preserve_symint(max_seqlen_q)
             ctx.h_q = int(h_q)
             ctx.h_kv = int(h_kv)
             ctx.is_causal = bool(is_causal)
@@ -538,7 +851,7 @@ class _VarlenFusedGQAFunc(torch.autograd.Function):
         if not (needs_dx or needs_dw_qkv or needs_dw_out):
             return (None,) * 11
         x, w_qkv, w_out, qkv, attn_out, lse, cu_seqlens_q, cos, sin, offsets = ctx.saved_tensors
-        dx, dw_qkv, dw_out = _C_ext.fused_gqa_varlen_bwd(
+        dx, dw_qkv, dw_out = _backend().fused_gqa_varlen_bwd(
             grad_out.contiguous(),
             x,
             qkv,
@@ -593,7 +906,7 @@ class _VarlenFusedCrossGQAFunc(torch.autograd.Function):
         offsets: Optional[torch.Tensor],
     ) -> torch.Tensor:
         save_for_bwd = any(ctx.needs_input_grad[:5])
-        out, q, kv, attn_out, lse = _C_ext.fused_cross_gqa_varlen_fwd(
+        out, q, kv, attn_out, lse = _backend().fused_cross_gqa_varlen_fwd(
             x,
             context,
             w_q,
@@ -601,7 +914,7 @@ class _VarlenFusedCrossGQAFunc(torch.autograd.Function):
             w_out,
             cu_seqlens_q,
             cu_seqlens_k,
-            int(max_seqlen_q),
+            _preserve_symint(max_seqlen_q),
             int(h_q),
             int(h_kv),
             cos,
@@ -613,7 +926,7 @@ class _VarlenFusedCrossGQAFunc(torch.autograd.Function):
             ctx.save_for_backward(
                 x, context, w_q, w_kv, w_out, q, kv, attn_out, lse, cu_seqlens_q, cu_seqlens_k, cos, sin, offsets
             )
-            ctx.max_seqlen_k = int(max_seqlen_k)
+            ctx.max_seqlen_k = _preserve_symint(max_seqlen_k)
             ctx.h_q = int(h_q)
             ctx.h_kv = int(h_kv)
         return out
@@ -626,7 +939,7 @@ class _VarlenFusedCrossGQAFunc(torch.autograd.Function):
         (
             x, context, w_q, w_kv, w_out, q, kv, attn_out, lse, cu_seqlens_q, cu_seqlens_k, cos, sin, offsets
         ) = ctx.saved_tensors
-        dx, d_ctx, dw_q, dw_kv, dw_out = _C_ext.fused_cross_gqa_varlen_bwd(
+        dx, d_ctx, dw_q, dw_kv, dw_out = _backend().fused_cross_gqa_varlen_bwd(
             grad_out.contiguous(),
             x,
             context,
@@ -669,6 +982,177 @@ class _VarlenFusedCrossGQAFunc(torch.autograd.Function):
         )
 
 
+class _VarlenVisionSelfGQAFunc(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_qkv: torch.Tensor,
+        w_out: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        h_q: int,
+        h_kv: int,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        save_for_bwd = any(ctx.needs_input_grad[:3])
+        out, qkv, attn_out, lse = _backend().fused_vision_self_gqa_fwd(
+            x,
+            w_qkv,
+            w_out,
+            cu_seqlens,
+            _preserve_symint(max_seqlen),
+            int(h_q),
+            int(h_kv),
+            cos,
+            sin,
+            save_for_bwd,
+        )
+        if save_for_bwd:
+            ctx.save_for_backward(x, w_qkv, w_out, qkv, attn_out, lse, cu_seqlens, cos, sin)
+            ctx.max_seqlen = _preserve_symint(max_seqlen)
+            ctx.h_q = int(h_q)
+            ctx.h_kv = int(h_kv)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_dx, needs_dw_qkv, needs_dw_out = ctx.needs_input_grad[:3]
+        if not (needs_dx or needs_dw_qkv or needs_dw_out):
+            return (None,) * 9
+        x, w_qkv, w_out, qkv, attn_out, lse, cu_seqlens, cos, sin = ctx.saved_tensors
+        dx, dw_qkv, dw_out = _backend().fused_vision_self_gqa_bwd(
+            grad_out.contiguous(),
+            x,
+            qkv,
+            attn_out,
+            lse,
+            w_qkv,
+            w_out,
+            cu_seqlens,
+            ctx.max_seqlen,
+            ctx.h_q,
+            ctx.h_kv,
+            cos,
+            sin,
+            bool(needs_dx),
+            bool(needs_dw_qkv),
+            bool(needs_dw_out),
+        )
+        return (
+            dx if needs_dx else None,
+            dw_qkv if needs_dw_qkv else None,
+            dw_out if needs_dw_out else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _VarlenVisionSRAGQAFunc(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        x_sr: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv: torch.Tensor,
+        w_out: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        h_q: int,
+        h_kv: int,
+        cos_q: torch.Tensor,
+        sin_q: torch.Tensor,
+        cos_k: torch.Tensor,
+        sin_k: torch.Tensor,
+    ) -> torch.Tensor:
+        save_for_bwd = any(ctx.needs_input_grad[:5])
+        out, q, kv, attn_out, lse = _backend().fused_vision_sra_gqa_fwd(
+            x,
+            x_sr,
+            w_q,
+            w_kv,
+            w_out,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            _preserve_symint(max_seqlen_q),
+            int(h_q),
+            int(h_kv),
+            cos_q,
+            sin_q,
+            cos_k,
+            sin_k,
+            save_for_bwd,
+        )
+        if save_for_bwd:
+            ctx.save_for_backward(
+                x, x_sr, w_q, w_kv, w_out, q, kv, attn_out, lse, cu_seqlens_q, cu_seqlens_k, cos_q, sin_q, cos_k, sin_k
+            )
+            ctx.max_seqlen_k = _preserve_symint(max_seqlen_k)
+            ctx.h_q = int(h_q)
+            ctx.h_kv = int(h_kv)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_dx, needs_dx_sr, needs_dw_q, needs_dw_kv, needs_dw_out = ctx.needs_input_grad[:5]
+        if not (needs_dx or needs_dx_sr or needs_dw_q or needs_dw_kv or needs_dw_out):
+            return (None,) * 15
+        (
+            x, x_sr, w_q, w_kv, w_out, q, kv, attn_out, lse, cu_seqlens_q, cu_seqlens_k, cos_q, sin_q, cos_k, sin_k
+        ) = ctx.saved_tensors
+        dx, dx_sr, dw_q, dw_kv, dw_out = _backend().fused_vision_sra_gqa_bwd(
+            grad_out.contiguous(),
+            x,
+            x_sr,
+            q,
+            kv,
+            attn_out,
+            lse,
+            w_q,
+            w_kv,
+            w_out,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            ctx.max_seqlen_k,
+            ctx.h_q,
+            ctx.h_kv,
+            cos_q,
+            sin_q,
+            cos_k,
+            sin_k,
+            bool(needs_dx),
+            bool(needs_dx_sr),
+            bool(needs_dw_q),
+            bool(needs_dw_kv),
+            bool(needs_dw_out),
+        )
+        return (
+            dx if needs_dx else None,
+            dx_sr if needs_dx_sr else None,
+            dw_q if needs_dw_q else None,
+            dw_kv if needs_dw_kv else None,
+            dw_out if needs_dw_out else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def varlen_flash_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -683,7 +1167,7 @@ def varlen_flash_attention(
     offsets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
-    Autograd-capable variable-length FlashAttention with fused RoPE in pure THD layout.
+    Autograd-capable variable-length FlashAttention with fused 1D RoPE in pure THD layout.
 
     Args:
         q: (Total_Lq, H_q, 64) float16 (supports 8-elem aligned strided slices)
@@ -716,12 +1200,74 @@ def varlen_flash_attention(
         _ensure_strided_3d(v),
         cu_q,
         cu_k,
-        int(max_seqlen_q),
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_q),
+        _preserve_symint(max_seqlen_k),
         _contiguous_or_none(cos),
         _contiguous_or_none(sin),
         bool(is_causal),
         _contiguous_or_none(offsets),
+    )
+
+
+def varlen_flash_attention_2d(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    cos_k: Optional[torch.Tensor] = None,
+    sin_k: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    is_causal: bool = False,
+) -> torch.Tensor:
+    """
+    Autograd-capable variable-length FlashAttention with fused per-token 2D RoPE in THD layout.
+
+    Args:
+        q: (Total_Lq, H_q, 64) float16
+        k: (Total_Lk, H_kv, 64) float16
+        v: (Total_Lk, H_kv, 64) float16
+        cu_seqlens_q: (B + 1,) int32
+        cos_q, sin_q: (Total_Lq, 64) float16 per-token 2D RoPE tables for queries
+        cu_seqlens_k: Optional (B + 1,) int32, defaults to cu_seqlens_q
+        cos_k, sin_k: Optional (Total_Lk, 64) float16 per-token 2D RoPE tables for keys
+        max_seqlen_q, max_seqlen_k: Optional max sequence lengths
+        is_causal: bool causal mask flag
+    Returns:
+        o: (Total_Lq, H_q, 64) float16
+    """
+    _require_cuda_ext()
+    if (cos_k is None) != (sin_k is None):
+        raise ValueError("cos_k and sin_k must either both be provided or both be None")
+
+    cu_q = cu_seqlens_q.contiguous()
+    cu_k = cu_q if cu_seqlens_k is None else cu_seqlens_k.contiguous()
+    cq = cos_q.contiguous()
+    sq = sin_q.contiguous()
+    ck = cq if cos_k is None else cos_k.contiguous()
+    sk = sq if sin_k is None else sin_k.contiguous()
+
+    if max_seqlen_q is None:
+        max_seqlen_q = _infer_max_seqlen(cu_q)
+    if max_seqlen_k is None:
+        max_seqlen_k = max_seqlen_q if cu_k is cu_q else _infer_max_seqlen(cu_k)
+
+    return _VarlenFlashAttention2DFunc.apply(
+        _ensure_strided_3d(q),
+        _ensure_strided_3d(k),
+        _ensure_strided_3d(v),
+        cu_q,
+        cu_k,
+        _preserve_symint(max_seqlen_q),
+        _preserve_symint(max_seqlen_k),
+        cq,
+        sq,
+        ck,
+        sk,
+        bool(is_causal),
     )
 
 
@@ -759,13 +1305,13 @@ def varlen_flash_decode(
     if max_seqlen_k is None:
         max_seqlen_k = int(seqlens.max().item()) if seqlens.numel() > 0 else 0
 
-    return _C_ext.fused_mha_varlen_decode(
+    return _backend().fused_mha_varlen_decode(
         _ensure_strided_3d(q),
         k_cache,
         v_cache,
         bt,
         seqlens,
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_k),
         _contiguous_or_none(cos),
         _contiguous_or_none(sin),
         _contiguous_or_none(offsets),
@@ -786,7 +1332,7 @@ def varlen_gqa_attention(
     is_causal: bool = False,
     offsets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused bias-free Self-Attention Linear + FlashAttention + OutProj (eager autograd)."""
+    """Fused bias-free 1D Self-Attention Linear + FlashAttention + OutProj (eager + compile)."""
     _require_cuda_ext()
     if h_q is None:
         if x.shape[1] % 64 != 0:
@@ -804,7 +1350,7 @@ def varlen_gqa_attention(
         w_qkv,
         w_out,
         cu_q,
-        int(max_seqlen_q),
+        _preserve_symint(max_seqlen_q),
         int(h_q),
         int(h_kv),
         _contiguous_or_none(cos),
@@ -842,12 +1388,12 @@ def varlen_gqa_prefill(
     if max_seqlen_q is None:
         max_seqlen_q = _infer_max_seqlen(cu_q)
 
-    return _C_ext.fused_gqa_varlen_prefill(
+    return _backend().fused_gqa_varlen_prefill(
         x if x.is_contiguous() else x.contiguous(),
         w_qkv,
         w_out,
         cu_q,
-        int(max_seqlen_q),
+        _preserve_symint(max_seqlen_q),
         int(h_q),
         int(h_kv),
         k_cache,
@@ -877,7 +1423,7 @@ def varlen_cross_gqa_attention(
     sin: Optional[torch.Tensor] = None,
     offsets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused bias-free Cross-Attention Linear + FlashAttention + OutProj (eager autograd)."""
+    """Fused bias-free 1D Cross-Attention Linear + FlashAttention + OutProj (eager + compile)."""
     _require_cuda_ext()
     if h_q is None:
         h_q = x.shape[1] // 64
@@ -899,8 +1445,8 @@ def varlen_cross_gqa_attention(
         w_out,
         cu_q,
         cu_k,
-        int(max_seqlen_q),
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_q),
+        _preserve_symint(max_seqlen_k),
         int(h_q),
         int(h_kv),
         _contiguous_or_none(cos),
@@ -935,7 +1481,7 @@ def varlen_gqa_decode(
     if max_seqlen_k is None:
         max_seqlen_k = int(cache_seqlens.max().item()) + 1 if cache_seqlens.numel() > 0 else 0
 
-    return _C_ext.fused_gqa_varlen_decode(
+    return _backend().fused_gqa_varlen_decode(
         x if x.is_contiguous() else x.contiguous(),
         w_qkv,
         w_out,
@@ -943,7 +1489,7 @@ def varlen_gqa_decode(
         v_cache,
         block_table.contiguous(),
         cache_seqlens,
-        int(max_seqlen_k),
+        _preserve_symint(max_seqlen_k),
         int(h_q),
         int(h_kv),
         _contiguous_or_none(cos),
@@ -953,17 +1499,111 @@ def varlen_gqa_decode(
     )
 
 
+def varlen_vision_self_gqa(
+    x: torch.Tensor,
+    w_qkv: torch.Tensor,
+    w_out: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    max_seqlen: Optional[int] = None,
+    h_q: Optional[int] = None,
+    h_kv: Optional[int] = None,
+) -> torch.Tensor:
+    """Fused bias-free 2D Vision Self-Attention + Fused 2D RoPE (eager + compile)."""
+    _require_cuda_ext()
+    if h_q is None:
+        if x.shape[1] % 64 != 0:
+            raise ValueError(f"x.shape[1] ({x.shape[1]}) must be divisible by 64")
+        h_q = x.shape[1] // 64
+    if h_kv is None:
+        h_kv = (w_qkv.shape[0] // 64 - h_q) // 2
+
+    cu = cu_seqlens.contiguous()
+    if max_seqlen is None:
+        max_seqlen = _infer_max_seqlen(cu)
+
+    return _VarlenVisionSelfGQAFunc.apply(
+        x if x.is_contiguous() else x.contiguous(),
+        w_qkv,
+        w_out,
+        cu,
+        _preserve_symint(max_seqlen),
+        int(h_q),
+        int(h_kv),
+        cos.contiguous(),
+        sin.contiguous(),
+    )
+
+
+def varlen_vision_sra_gqa(
+    x: torch.Tensor,
+    x_sr: torch.Tensor,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    w_out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cos_k: torch.Tensor,
+    sin_k: torch.Tensor,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    h_q: Optional[int] = None,
+    h_kv: Optional[int] = None,
+) -> torch.Tensor:
+    """Fused bias-free 2D Vision Spatial-Reduction Attention + Fused 2D RoPE (eager + compile)."""
+    _require_cuda_ext()
+    if h_q is None:
+        if x.shape[1] % 64 != 0:
+            raise ValueError(f"x.shape[1] ({x.shape[1]}) must be divisible by 64")
+        h_q = x.shape[1] // 64
+    if h_kv is None:
+        h_kv = w_kv.shape[0] // (2 * 64)
+
+    cu_q = cu_seqlens_q.contiguous()
+    cu_k = cu_seqlens_k.contiguous()
+    if max_seqlen_q is None:
+        max_seqlen_q = _infer_max_seqlen(cu_q)
+    if max_seqlen_k is None:
+        max_seqlen_k = _infer_max_seqlen(cu_k)
+
+    return _VarlenVisionSRAGQAFunc.apply(
+        x if x.is_contiguous() else x.contiguous(),
+        x_sr if x_sr.is_contiguous() else x_sr.contiguous(),
+        w_q,
+        w_kv,
+        w_out,
+        cu_q,
+        cu_k,
+        _preserve_symint(max_seqlen_q),
+        _preserve_symint(max_seqlen_k),
+        int(h_q),
+        int(h_kv),
+        cos_q.contiguous(),
+        sin_q.contiguous(),
+        cos_k.contiguous(),
+        sin_k.contiguous(),
+    )
+
+
 __all__ = [
     "HAS_CUDA_EXT",
     "fused_mha_varlen_fwd",
     "fused_mha_varlen_bwd",
+    "fused_mha_varlen_rope2d_fwd",
+    "fused_mha_varlen_rope2d_bwd",
     "prefill_to_paged_kv",
     "paged_kv_append",
     "fused_mha_varlen_decode",
     "varlen_flash_attention",
+    "varlen_flash_attention_2d",
     "varlen_flash_decode",
     "varlen_gqa_attention",
     "varlen_gqa_prefill",
     "varlen_cross_gqa_attention",
     "varlen_gqa_decode",
+    "varlen_vision_self_gqa",
+    "varlen_vision_sra_gqa",
 ]

@@ -40,6 +40,38 @@ std::tuple<at::Tensor, at::Tensor> fused_mha_varlen_fwd(
     const std::optional<at::Tensor>& offsets = std::nullopt  // (B,) [Int32] per-sequence RoPE offset
 );
 
+// Forward with Fused Per-Token 2D RoPE (cos_q/sin_q: (Total_Lq, 64), cos_k/sin_k: (Total_Lk, 64))
+void launch_fused_mha_varlen_rope2d_fwd_into(
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_q,                                    // max Q sequence length in batch
+    at::Tensor& o,                                           // (Total_Lq, H_q, 64) [FP16]
+    const std::optional<at::Tensor>& lse_opt,                // (H_q, Total_Lq) [FP32]
+    const at::Tensor& cos_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,                                 // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,                                 // (Total_Lk, 64) [FP16]
+    bool is_causal = false                                   // causal mask flag
+);
+
+// Outputs: (o: (Total_Lq, H_q, 64) FP16, lse: (H_q, Total_Lq) FP32)
+std::tuple<at::Tensor, at::Tensor> fused_mha_varlen_rope2d_fwd(
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_q,                                    // max Q sequence length in batch
+    const at::Tensor& cos_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,                                 // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,                                 // (Total_Lk, 64) [FP16]
+    bool is_causal = false                                   // causal mask flag
+);
+
 // 2. Backward: Varlen FlashAttention Backward + Fused RoPE Backward
 // Launcher writing directly into preallocated dq_out, dk_out, dv_out
 void launch_fused_mha_varlen_bwd_into(
@@ -75,6 +107,45 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_mha_varlen_bwd(
     int64_t max_seqlen_k,                                    // max K sequence length in batch
     const std::optional<at::Tensor>& cos = std::nullopt,     // (L_max, 64) [FP16]
     const std::optional<at::Tensor>& sin = std::nullopt,     // (L_max, 64) [FP16]
+    bool is_causal = false                                   // causal mask flag
+);
+
+// Backward with Fused Per-Token 2D RoPE (cos_q/sin_q: (Total_Lq, 64), cos_k/sin_k: (Total_Lk, 64))
+void launch_fused_mha_varlen_rope2d_bwd_into(
+    const at::Tensor& do_grad,                               // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& o,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& lse,                                   // (H_q, Total_Lq) [FP32]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_k,                                    // max K sequence length in batch
+    at::Tensor& dq_out,                                      // (Total_Lq, H_q, 64) [FP16]
+    at::Tensor& dk_out,                                      // (Total_Lk, H_kv, 64) [FP16]
+    at::Tensor& dv_out,                                      // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& cos_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,                                 // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,                                 // (Total_Lk, 64) [FP16]
+    bool is_causal = false                                   // causal mask flag
+);
+
+// Outputs: (dq: (Total_Lq, H_q, 64) FP16, dk: (Total_Lk, H_kv, 64) FP16, dv: (Total_Lk, H_kv, 64) FP16)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_mha_varlen_rope2d_bwd(
+    const at::Tensor& do_grad,                               // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& k,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& v,                                     // (Total_Lk, H_kv, 64) [FP16]
+    const at::Tensor& o,                                     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& lse,                                   // (H_q, Total_Lq) [FP32]
+    const at::Tensor& cu_seqlens_q,                          // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k,                          // (B + 1,) [Int32]
+    int64_t max_seqlen_k,                                    // max K sequence length in batch
+    const at::Tensor& cos_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,                                 // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,                                 // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,                                 // (Total_Lk, 64) [FP16]
     bool is_causal = false                                   // causal mask flag
 );
 
@@ -274,4 +345,90 @@ at::Tensor fused_gqa_varlen_decode(
     const std::optional<at::Tensor>& sin = std::nullopt,     // (L_max, 64) [FP16]
     const std::optional<at::Tensor>& offsets = std::nullopt, // (B,) [Int32]
     std::optional<bool> use_splitk = std::nullopt            // force Split-K on/off (None = auto)
+);
+
+// 6. Fused 2D Vision GQA Blocks (RoPE2D, bidirectional, bias-free, cuBLAS via at::mm)
+// Vision Self-Attention Forward (Full 2D Self-Attention with per-token 2D RoPE)
+// Outputs: (out, qkv, attn_out, lse)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_vision_self_gqa_fwd(
+    const at::Tensor& x,            // (Total_L, embed_dim) [FP16]
+    const at::Tensor& w_qkv,        // ((H_q + 2*H_kv)*64, embed_dim) [FP16]
+    const at::Tensor& w_out,        // (embed_dim, H_q*64) [FP16]
+    const at::Tensor& cu_seqlens,   // (B + 1,) [Int32]
+    int64_t max_seqlen,             // max sequence length in batch
+    int64_t H_q,                    // number of Q heads
+    int64_t H_kv,                   // number of K/V heads
+    const at::Tensor& cos,          // (Total_L, 64) [FP16] per-token 2D RoPE cos
+    const at::Tensor& sin,          // (Total_L, 64) [FP16] per-token 2D RoPE sin
+    bool save_for_bwd = true        // retain qkv/attn_out/lse for backward
+);
+
+// Vision Self-Attention Backward
+// Outputs: (dx, dw_qkv, dw_out)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_vision_self_gqa_bwd(
+    const at::Tensor& grad_out,     // (Total_L, embed_dim) [FP16]
+    const at::Tensor& x,            // (Total_L, embed_dim) [FP16]
+    const at::Tensor& qkv,          // (Total_L, H_q + 2*H_kv, 64) [FP16]
+    const at::Tensor& attn_out,     // (Total_L, H_q, 64) [FP16]
+    const at::Tensor& lse,          // (H_q, Total_L) [FP32]
+    const at::Tensor& w_qkv,        // ((H_q + 2*H_kv)*64, embed_dim) [FP16]
+    const at::Tensor& w_out,        // (embed_dim, H_q*64) [FP16]
+    const at::Tensor& cu_seqlens,   // (B + 1,) [Int32]
+    int64_t max_seqlen,             // max sequence length in batch
+    int64_t H_q,                    // number of Q heads
+    int64_t H_kv,                   // number of K/V heads
+    const at::Tensor& cos,          // (Total_L, 64) [FP16] per-token 2D RoPE cos
+    const at::Tensor& sin,          // (Total_L, 64) [FP16] per-token 2D RoPE sin
+    bool needs_dx = true,           // compute dx
+    bool needs_dw_qkv = true,       // compute dw_qkv
+    bool needs_dw_out = true        // compute dw_out
+);
+
+// Vision Spatial-Reduction Attention (SRA) Forward (Q at full res, K/V at reduced res, per-token 2D RoPE)
+// Outputs: (out, q, kv, attn_out, lse)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_vision_sra_gqa_fwd(
+    const at::Tensor& x,            // (Total_Lq, embed_dim) [FP16]
+    const at::Tensor& x_sr,         // (Total_Lk, sr_dim) [FP16]
+    const at::Tensor& w_q,          // (H_q*64, embed_dim) [FP16]
+    const at::Tensor& w_kv,         // (2*H_kv*64, sr_dim) [FP16]
+    const at::Tensor& w_out,        // (embed_dim, H_q*64) [FP16]
+    const at::Tensor& cu_seqlens_q, // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k, // (B + 1,) [Int32]
+    int64_t max_seqlen_q,           // max Q sequence length in batch
+    int64_t H_q,                    // number of Q heads
+    int64_t H_kv,                   // number of K/V heads
+    const at::Tensor& cos_q,        // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,        // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,        // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,        // (Total_Lk, 64) [FP16]
+    bool save_for_bwd = true        // retain q/kv/attn_out/lse for backward
+);
+
+// Vision Spatial-Reduction Attention (SRA) Backward
+// Outputs: (dx, dx_sr, dw_q, dw_kv, dw_out)
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_vision_sra_gqa_bwd(
+    const at::Tensor& grad_out,     // (Total_Lq, embed_dim) [FP16]
+    const at::Tensor& x,            // (Total_Lq, embed_dim) [FP16]
+    const at::Tensor& x_sr,         // (Total_Lk, sr_dim) [FP16]
+    const at::Tensor& q,            // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& kv,           // (Total_Lk, 2*H_kv, 64) [FP16]
+    const at::Tensor& attn_out,     // (Total_Lq, H_q, 64) [FP16]
+    const at::Tensor& lse,          // (H_q, Total_Lq) [FP32]
+    const at::Tensor& w_q,          // (H_q*64, embed_dim) [FP16]
+    const at::Tensor& w_kv,         // (2*H_kv*64, sr_dim) [FP16]
+    const at::Tensor& w_out,        // (embed_dim, H_q*64) [FP16]
+    const at::Tensor& cu_seqlens_q, // (B + 1,) [Int32]
+    const at::Tensor& cu_seqlens_k, // (B + 1,) [Int32]
+    int64_t max_seqlen_k,           // max K sequence length in batch
+    int64_t H_q,                    // number of Q heads
+    int64_t H_kv,                   // number of K/V heads
+    const at::Tensor& cos_q,        // (Total_Lq, 64) [FP16]
+    const at::Tensor& sin_q,        // (Total_Lq, 64) [FP16]
+    const at::Tensor& cos_k,        // (Total_Lk, 64) [FP16]
+    const at::Tensor& sin_k,        // (Total_Lk, 64) [FP16]
+    bool needs_dx = true,           // compute dx
+    bool needs_dx_sr = true,        // compute dx_sr
+    bool needs_dw_q = true,         // compute dw_q
+    bool needs_dw_kv = true,        // compute dw_kv
+    bool needs_dw_out = true        // compute dw_out
 );
