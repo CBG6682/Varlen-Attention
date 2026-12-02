@@ -172,6 +172,7 @@ if should_compile:
             "kv_cache.cu",
             "mha_decode.cu",
             "gqa_fused.cu",
+            "rope2d_fwd.cu",
         ]
     ]
 

@@ -467,7 +467,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_cro
         at::Tensor k = kv.narrow(1, 0, H_kv);
         at::Tensor v = kv.narrow(1, H_kv, H_kv);
 
-        at::Tensor dq   = at::empty({Total_Lq, H_q, 64}, x.options());
+        const bool reuse_do_for_dq = (max_seqlen_k > 64);
+        at::Tensor dq   = reuse_do_for_dq
+            ? d_attn_out
+            : at::empty({Total_Lq, H_q, 64}, x.options());
         at::Tensor d_kv = at::empty({Total_Lk, 2 * H_kv, 64}, context.options());
         at::Tensor dk   = d_kv.narrow(1, 0, H_kv);
         at::Tensor dv   = d_kv.narrow(1, H_kv, H_kv);
@@ -947,7 +950,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_vis
         at::Tensor k = kv.narrow(1, 0, H_kv);
         at::Tensor v = kv.narrow(1, H_kv, H_kv);
 
-        at::Tensor dq   = at::empty({Total_Lq, H_q, 64}, x.options());
+        const bool reuse_do_for_dq = (max_seqlen_k > 64);
+        at::Tensor dq   = reuse_do_for_dq
+            ? d_attn_out
+            : at::empty({Total_Lq, H_q, 64}, x.options());
         at::Tensor d_kv = at::empty({Total_Lk, 2 * H_kv, 64}, x_sr.options());
         at::Tensor dk   = d_kv.narrow(1, 0, H_kv);
         at::Tensor dv   = d_kv.narrow(1, H_kv, H_kv);

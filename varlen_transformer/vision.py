@@ -285,6 +285,14 @@ class ZOrderSpatialReduction(nn.Module):
         self.reduction = nn.Linear(self.group_size * self.d_model, self.d_model, bias=False)
         self.norm = nn.LayerNorm(self.d_model)
 
+    def reduce_tokens(self, x: torch.Tensor) -> torch.Tensor:
+        """Project `group_size` contiguous Z-order tokens into one reduced-resolution token."""
+        if type(x.shape[0]) is int and x.shape[0] % self.group_size != 0:
+            raise ValueError(
+                f"Expected token count divisible by {self.group_size}, got {x.shape[0]}"
+            )
+        return self.norm(self.reduction(x.reshape(-1, self.group_size * self.d_model)))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -292,12 +300,7 @@ class ZOrderSpatialReduction(nn.Module):
         coords_q: torch.Tensor,
         max_seqlen_q: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        if type(x.shape[0]) is int and x.shape[0] % self.group_size != 0:
-            raise ValueError(
-                f"Expected token count divisible by {self.group_size}, got {x.shape[0]}"
-            )
-
-        x_sr = self.norm(self.reduction(x.reshape(-1, self.group_size * self.d_model)))
+        x_sr = self.reduce_tokens(x)
         cu_k = torch.div(cu_seqlens_q, self.group_size, rounding_mode="floor").to(dtype=torch.int32)
         coords_k = coords_q.reshape(-1, self.group_size, 2).mean(dim=1)
         if max_seqlen_q is None:
@@ -333,11 +336,19 @@ class VarlenVisionSelfAttention2D(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        coords: torch.Tensor,
-        rope_2d: RoPE2D,
+        coords: Optional[torch.Tensor] = None,
+        rope_2d: Optional[RoPE2D] = None,
         max_seqlen: Optional[int] = None,
+        *,
+        cos: Optional[torch.Tensor] = None,
+        sin: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        cos, sin = rope_2d(coords, dtype=x.dtype)
+        if cos is None or sin is None:
+            if coords is None or rope_2d is None:
+                raise ValueError(
+                    "Either precomputed `(cos, sin)` or both `(coords, rope_2d)` must be provided."
+                )
+            cos, sin = rope_2d(coords, dtype=x.dtype)
         return varlen_vision_self_gqa(
             x=x,
             w_qkv=self.qkv_proj.weight,
@@ -381,13 +392,41 @@ class VarlenVisionSRAAttention2D(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        coords: torch.Tensor,
-        rope_2d: RoPE2D,
+        coords: Optional[torch.Tensor] = None,
+        rope_2d: Optional[RoPE2D] = None,
         max_seqlen: Optional[int] = None,
+        *,
+        cu_seqlens_k: Optional[torch.Tensor] = None,
+        max_seqlen_k: Optional[int] = None,
+        cos_q: Optional[torch.Tensor] = None,
+        sin_q: Optional[torch.Tensor] = None,
+        cos_k: Optional[torch.Tensor] = None,
+        sin_k: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        x_sr, cu_k, coords_k, max_k = self.sr(x, cu_seqlens, coords, max_seqlen_q=max_seqlen)
-        cos_q, sin_q = rope_2d(coords, dtype=x.dtype)
-        cos_k, sin_k = rope_2d(coords_k, dtype=x.dtype)
+        if (
+            cu_seqlens_k is not None
+            and cos_q is not None
+            and sin_q is not None
+            and cos_k is not None
+            and sin_k is not None
+        ):
+            x_sr = self.sr.reduce_tokens(x)
+            cu_k = cu_seqlens_k
+            if max_seqlen_k is not None:
+                max_k = _preserve_symint(max_seqlen_k)
+            elif max_seqlen is not None:
+                max_k = _preserve_symint(max_seqlen) // self.sr.group_size
+            else:
+                max_k = _infer_max_seqlen(cu_k)
+        else:
+            if coords is None or rope_2d is None:
+                raise ValueError(
+                    "Either precomputed `(cu_seqlens_k, cos_q, sin_q, cos_k, sin_k)` "
+                    "or both `(coords, rope_2d)` must be provided."
+                )
+            x_sr, cu_k, coords_k, max_k = self.sr(x, cu_seqlens, coords, max_seqlen_q=max_seqlen)
+            cos_q, sin_q = rope_2d(coords, dtype=x.dtype)
+            cos_k, sin_k = rope_2d(coords_k, dtype=x.dtype)
         return varlen_vision_sra_gqa(
             x=x,
             x_sr=x_sr,
@@ -445,11 +484,42 @@ class VarlenVisionBlock(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        coords: torch.Tensor,
-        rope_2d: RoPE2D,
+        coords: Optional[torch.Tensor] = None,
+        rope_2d: Optional[RoPE2D] = None,
         max_seqlen: Optional[int] = None,
+        *,
+        cu_seqlens_k: Optional[torch.Tensor] = None,
+        max_seqlen_k: Optional[int] = None,
+        cos_q: Optional[torch.Tensor] = None,
+        sin_q: Optional[torch.Tensor] = None,
+        cos_k: Optional[torch.Tensor] = None,
+        sin_k: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cu_seqlens, coords, rope_2d, max_seqlen=max_seqlen)
+        if self.sr_ratio > 1:
+            attn_out = self.attn(
+                self.norm1(x),
+                cu_seqlens,
+                coords,
+                rope_2d,
+                max_seqlen=max_seqlen,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_k=max_seqlen_k,
+                cos_q=cos_q,
+                sin_q=sin_q,
+                cos_k=cos_k,
+                sin_k=sin_k,
+            )
+        else:
+            attn_out = self.attn(
+                self.norm1(x),
+                cu_seqlens,
+                coords,
+                rope_2d,
+                max_seqlen=max_seqlen,
+                cos=cos_q,
+                sin=sin_q,
+            )
+        x = x + attn_out
         x = x + self.fc2(self.act(self.fc1(self.norm2(x))))
         return x
 
@@ -545,8 +615,34 @@ class VarlenHierarchicalVisionEncoder(nn.Module):
 
         num_stages = len(self.stages)
         for s, stage in enumerate(self.stages):
+            cos_q, sin_q = self.rope_2d(cur_coords, dtype=x.dtype)
+            sr_ratio = self.stage_sr_ratios[s]
+            if sr_ratio > 1:
+                group_size = sr_ratio * sr_ratio
+                cu_k = torch.div(cu, group_size, rounding_mode="floor").to(dtype=torch.int32)
+                coords_k = cur_coords.reshape(-1, group_size, 2).mean(dim=1)
+                cos_k, sin_k = self.rope_2d(coords_k, dtype=x.dtype)
+                max_k = eff_max // group_size
+            else:
+                cu_k = None
+                max_k = None
+                cos_k = None
+                sin_k = None
+
             for block in stage:
-                x = block(x, cu, cur_coords, self.rope_2d, max_seqlen=eff_max)
+                x = block(
+                    x,
+                    cu,
+                    cur_coords,
+                    self.rope_2d,
+                    max_seqlen=eff_max,
+                    cu_seqlens_k=cu_k,
+                    max_seqlen_k=max_k,
+                    cos_q=cos_q,
+                    sin_q=sin_q,
+                    cos_k=cos_k,
+                    sin_k=sin_k,
+                )
             if s < num_stages - 1:
                 x, cu, cur_coords, eff_max = self.downsamples[s](
                     x, cu, cur_coords, max_seqlen=eff_max

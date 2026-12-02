@@ -75,6 +75,8 @@ def _plot_vision_subplot(
     higher_ratio_is_better: bool = True,
     comp_label: str = "SDPA + Compile",
     varlen_label: str = "Varlen Vision (Eager)",
+    metric_varlen_comp: Optional[str] = None,
+    varlen_comp_label: Optional[str] = None,
 ) -> None:
     if not rows:
         ax.set_visible(False)
@@ -83,12 +85,18 @@ def _plot_vision_subplot(
     x_idx = list(range(len(labels)))
     width = 0.36
     has_comp = all(r.get(metric_base_comp) is not None for r in rows)
-    v_vals = [r[metric_varlen] for r in rows]
+    has_var_comp = metric_varlen_comp is not None and all(r.get(metric_varlen_comp) is not None for r in rows)
+    if has_comp and has_var_comp:
+        v_vals = [r[metric_varlen_comp] for r in rows]
+        v_lbl = varlen_comp_label or varlen_label
+    else:
+        v_vals = [r[metric_varlen] for r in rows]
+        v_lbl = varlen_label
     b_vals = [r[metric_base_comp] for r in rows] if has_comp else [r[metric_base_eager] for r in rows]
     b_lbl = comp_label if has_comp else f"{comp_label} [Eager]"
 
     ax.bar([i - width / 2 for i in x_idx], b_vals, width, label=b_lbl, color="#e63946")
-    ax.bar([i + width / 2 for i in x_idx], v_vals, width, label=varlen_label, color="#2a9d8f")
+    ax.bar([i + width / 2 for i in x_idx], v_vals, width, label=v_lbl, color="#2a9d8f")
     for i in x_idx:
         if higher_ratio_is_better:
             ann = f"{b_vals[i] / max(v_vals[i], 1e-6):.2f}x"
@@ -138,6 +146,7 @@ def _save_vision_plot(
         metric_varlen="varlen_fwdbwd_ms",
         title="VisionSelfAttention2D Fwd+Bwd Latency (Lower is Better)",
         ylabel="Latency (ms)",
+        varlen_label="Varlen Vision",
     )
     _plot_vision_subplot(
         axes[0, 1],
@@ -145,8 +154,11 @@ def _save_vision_plot(
         metric_base_comp="sdpa_comp_fwdbwd_ms",
         metric_base_eager="sdpa_eager_fwdbwd_ms",
         metric_varlen="varlen_fwdbwd_ms",
+        metric_varlen_comp="var_comp_fwdbwd_ms",
         title="VisionSRAAttention2D Fwd+Bwd Latency (Lower is Better)",
         ylabel="Latency (ms)",
+        varlen_label="Varlen Vision (Eager)",
+        varlen_comp_label="Varlen Vision + Compile",
     )
     _plot_vision_subplot(
         axes[1, 0],
@@ -154,20 +166,25 @@ def _save_vision_plot(
         metric_base_comp="sdpa_comp_fwdbwd_ms",
         metric_base_eager="sdpa_eager_fwdbwd_ms",
         metric_varlen="varlen_fwdbwd_ms",
+        metric_varlen_comp="var_comp_fwdbwd_ms",
         title="3-Stage Hierarchical Vision Encoder Fwd+Bwd Latency",
         ylabel="Latency (ms)",
+        varlen_label="Varlen Vision (Eager)",
+        varlen_comp_label="Varlen Vision + Compile",
     )
     _plot_vision_subplot(
         axes[1, 1],
         enc_results,
         metric_base_comp="sdpa_vram_mb",
         metric_base_eager="sdpa_vram_mb",
-        metric_varlen="varlen_vram_mb",
+        metric_varlen="var_eager_vram_mb",
+        metric_varlen_comp="var_comp_vram_mb",
         title="Hierarchical Vision Encoder Peak VRAM (Lower is Better)",
         ylabel="Peak Memory (MB)",
         higher_ratio_is_better=False,
         comp_label="SDPA (Batched)",
         varlen_label="Varlen Vision (Packed)",
+        varlen_comp_label="Varlen Vision + Compile (Packed)",
     )
 
     fig.tight_layout()
@@ -293,16 +310,17 @@ def _benchmark_self2d(
 
             x_p = x_p_cpu.to(device=dev).requires_grad_(True)
             go_p = go_p_cpu.to(device=dev)
+            cos_v, sin_v = rope2(batch.coords, dtype=torch.float16)
             del x_p_cpu, go_p_cpu
 
             def _v_fwd():
                 with torch.no_grad():
-                    return mod_var(x_p, batch.cu_seqlens, batch.coords, rope2, max_seqlen=max_len)
+                    return mod_var(x_p, batch.cu_seqlens, max_seqlen=max_len, cos=cos_v, sin=sin_v)
 
             def _v_fwdbwd():
                 mod_var.zero_grad(set_to_none=True)
                 x_p.grad = None
-                o = mod_var(x_p, batch.cu_seqlens, batch.coords, rope2, max_seqlen=max_len)
+                o = mod_var(x_p, batch.cu_seqlens, max_seqlen=max_len, cos=cos_v, sin=sin_v)
                 o.backward(go_p)
                 return o
 
@@ -313,7 +331,7 @@ def _benchmark_self2d(
             torch.cuda.empty_cache()
             _, var_vram_mb = measure_peak_memory_mb(_v_fwdbwd)
             mod_var.zero_grad(set_to_none=True)
-            del x_p, go_p
+            del x_p, go_p, cos_v, sin_v
             gc.collect()
             torch.cuda.empty_cache()
         except RuntimeError as exc:
@@ -417,6 +435,9 @@ def _benchmark_sra2d(
         mod_sdpa_comp = (
             _compile_or_warn(mod_sdpa, f"SDPAVisionSRA_sr{sr_ratio}", dynamic=True) if include_compile else None
         )
+        mod_var_comp = (
+            _compile_or_warn(mod_var, f"VarlenVisionSRA_sr{sr_ratio}", dynamic=False) if include_compile else None
+        )
 
         batch, _, coords_pad, seqlens_q, pad_waste_pct = _prepare_vision_scenario(
             res_list, patch_size, block_align, dev
@@ -500,15 +521,68 @@ def _benchmark_sra2d(
             x_p = x_p_cpu.to(device=dev).requires_grad_(True)
             go_p = go_p_cpu.to(device=dev)
             del x_p_cpu, go_p_cpu
+            cu_kv = torch.div(batch.cu_seqlens, g_size, rounding_mode="floor").to(dtype=torch.int32)
+            coords_kv = batch.coords.reshape(-1, g_size, 2).mean(dim=1)
+            cos_qv, sin_qv = rope2(batch.coords, dtype=torch.float16)
+            cos_kv, sin_kv = rope2(coords_kv, dtype=torch.float16)
+            del coords_kv
+
+            var_comp_fwdbwd_ms: Optional[float] = None
+            var_comp_vram_mb: Optional[float] = None
+            if mod_var_comp is not None:
+                def _vc_fwdbwd():
+                    mod_var.zero_grad(set_to_none=True)
+                    x_p.grad = None
+                    o = mod_var_comp(
+                        x_p,
+                        batch.cu_seqlens,
+                        max_seqlen=max_lq,
+                        cu_seqlens_k=cu_kv,
+                        max_seqlen_k=max_lk,
+                        cos_q=cos_qv,
+                        sin_q=sin_qv,
+                        cos_k=cos_kv,
+                        sin_k=sin_kv,
+                    )
+                    o.backward(go_p)
+                    return o
+
+                var_comp_fwdbwd_ms, _, _ = cuda_benchmark(_vc_fwdbwd, warmup=max(6, warmup // 2), rep=rep)
+                mod_var.zero_grad(set_to_none=True)
+                x_p.grad = None
+                torch.cuda.empty_cache()
+                _, var_comp_vram_mb = measure_peak_memory_mb(_vc_fwdbwd)
+                mod_var.zero_grad(set_to_none=True)
+                x_p.grad = None
 
             def _v_fwd():
                 with torch.no_grad():
-                    return mod_var(x_p, batch.cu_seqlens, batch.coords, rope2, max_seqlen=max_lq)
+                    return mod_var(
+                        x_p,
+                        batch.cu_seqlens,
+                        max_seqlen=max_lq,
+                        cu_seqlens_k=cu_kv,
+                        max_seqlen_k=max_lk,
+                        cos_q=cos_qv,
+                        sin_q=sin_qv,
+                        cos_k=cos_kv,
+                        sin_k=sin_kv,
+                    )
 
             def _v_fwdbwd():
                 mod_var.zero_grad(set_to_none=True)
                 x_p.grad = None
-                o = mod_var(x_p, batch.cu_seqlens, batch.coords, rope2, max_seqlen=max_lq)
+                o = mod_var(
+                    x_p,
+                    batch.cu_seqlens,
+                    max_seqlen=max_lq,
+                    cu_seqlens_k=cu_kv,
+                    max_seqlen_k=max_lk,
+                    cos_q=cos_qv,
+                    sin_q=sin_qv,
+                    cos_k=cos_kv,
+                    sin_k=sin_kv,
+                )
                 o.backward(go_p)
                 return o
 
@@ -517,9 +591,9 @@ def _benchmark_sra2d(
             mod_var.zero_grad(set_to_none=True)
             x_p.grad = None
             torch.cuda.empty_cache()
-            _, var_vram_mb = measure_peak_memory_mb(_v_fwdbwd)
+            _, var_eager_vram_mb = measure_peak_memory_mb(_v_fwdbwd)
             mod_var.zero_grad(set_to_none=True)
-            del x_p, go_p
+            del x_p, go_p, cu_kv, cos_qv, sin_qv, cos_kv, sin_kv
             gc.collect()
             torch.cuda.empty_cache()
         except RuntimeError as exc:
@@ -527,7 +601,7 @@ def _benchmark_sra2d(
                 print(f"[WARN] Part B skipped (OOM) for {sname}")
                 mod_var.cpu()
                 mod_sdpa.cpu()
-                del mod_var, mod_sdpa, mod_sdpa_comp
+                del mod_var, mod_sdpa, mod_sdpa_comp, mod_var_comp
                 gc.collect()
                 torch.cuda.empty_cache()
                 continue
@@ -535,13 +609,19 @@ def _benchmark_sra2d(
 
         mod_var.cpu()
         mod_sdpa.cpu()
-        del mod_var, mod_sdpa, mod_sdpa_comp
+        del mod_var, mod_sdpa, mod_sdpa_comp, mod_var_comp
         gc.collect()
         torch.cuda.empty_cache()
 
-        sp_comp = sdpa_comp_fwdbwd_ms / max(var_fwdbwd_ms, 1e-6) if sdpa_comp_fwdbwd_ms is not None else None
+        var_vram_mb = var_comp_vram_mb if var_comp_vram_mb is not None else var_eager_vram_mb
+        sp_comp = (
+            sdpa_comp_fwdbwd_ms / max(var_comp_fwdbwd_ms, 1e-6)
+            if (sdpa_comp_fwdbwd_ms is not None and var_comp_fwdbwd_ms is not None)
+            else None
+        )
         sp_eager = sdpa_eager_fwdbwd_ms / max(var_fwdbwd_ms, 1e-6)
-        tflops = compute_tflops(flops_fwdbwd, var_fwdbwd_ms)
+        best_var_ms = var_comp_fwdbwd_ms if var_comp_fwdbwd_ms is not None else var_fwdbwd_ms
+        tflops = compute_tflops(flops_fwdbwd, best_var_ms)
 
         results.append(
             {
@@ -551,10 +631,13 @@ def _benchmark_sra2d(
                 "sdpa_comp_fwdbwd_ms": sdpa_comp_fwdbwd_ms,
                 "sdpa_eager_fwd_ms": sdpa_eager_fwd_ms,
                 "sdpa_eager_fwdbwd_ms": sdpa_eager_fwdbwd_ms,
+                "var_comp_fwdbwd_ms": var_comp_fwdbwd_ms,
                 "varlen_fwd_ms": var_fwd_ms,
                 "varlen_fwdbwd_ms": var_fwdbwd_ms,
                 "tflops_fwdbwd": tflops,
                 "sdpa_vram_mb": sdpa_vram_mb,
+                "var_comp_vram_mb": var_comp_vram_mb,
+                "var_eager_vram_mb": var_eager_vram_mb,
                 "varlen_vram_mb": var_vram_mb,
             }
         )
@@ -564,9 +647,10 @@ def _benchmark_sra2d(
                 f"{tot_tok}->{int(seqlens_k.sum().item())}",
                 f"{pad_waste_pct:.1f}%",
                 f"{sdpa_comp_fwdbwd_ms:.3f}" if sdpa_comp_fwdbwd_ms is not None else "N/A",
-                f"{var_fwdbwd_ms:.3f}",
+                f"{var_comp_fwdbwd_ms:.3f}" if var_comp_fwdbwd_ms is not None else "N/A",
                 f"{sp_comp:.2f}x" if sp_comp is not None else "N/A",
                 f"{sdpa_eager_fwdbwd_ms:.3f}",
+                f"{var_fwdbwd_ms:.3f}",
                 f"{sp_eager:.2f}x",
                 f"{tflops:.2f}",
                 f"{var_vram_mb:.1f} / {sdpa_vram_mb:.1f}",
@@ -578,10 +662,11 @@ def _benchmark_sra2d(
         "Lq->Lk",
         "Pad%",
         "SDPA+Comp(ms)",
-        "Varlen(ms)",
-        "vs Comp",
+        "Var+Comp(ms)",
+        "Comp Speedup",
         "SDPA Eager",
-        "vs Eager",
+        "Var Eager",
+        "Eager Speedup",
         "TFLOP/s",
         "VRAM MB (V/B)",
     ]
@@ -612,6 +697,9 @@ def _benchmark_encoder(
     # dynamic=False preserves static seq_len int checks so SDPAHierarchicalVisionEncoder uses aligned FP16 masks
     mod_sdpa_comp = (
         _compile_or_warn(mod_sdpa, "SDPAHierarchicalVisionEncoder", dynamic=False) if include_compile else None
+    )
+    mod_var_comp = (
+        _compile_or_warn(mod_var, "VarlenHierarchicalVisionEncoder", dynamic=False) if include_compile else None
     )
 
     scenarios = [
@@ -707,6 +795,31 @@ def _benchmark_encoder(
             go_p = go_p_cpu.to(device=dev)
             del patches_p_cpu, go_p_cpu
 
+            var_comp_fwd_ms: Optional[float] = None
+            var_comp_fwdbwd_ms: Optional[float] = None
+            var_comp_vram_mb: Optional[float] = None
+            if mod_var_comp is not None:
+                def _vc_fwd():
+                    with torch.no_grad():
+                        x_o, _, _ = mod_var_comp(patches_p, batch.cu_seqlens, batch.coords, max_seqlen=max_len)
+                        return x_o
+
+                def _vc_fwdbwd():
+                    mod_var.zero_grad(set_to_none=True)
+                    patches_p.grad = None
+                    x_o, _, _ = mod_var_comp(patches_p, batch.cu_seqlens, batch.coords, max_seqlen=max_len)
+                    x_o.backward(go_p)
+                    return x_o
+
+                var_comp_fwd_ms, _, _ = cuda_benchmark(_vc_fwd, warmup=max(4, warmup // 3), rep=max(10, rep // 2))
+                var_comp_fwdbwd_ms, _, _ = cuda_benchmark(_vc_fwdbwd, warmup=max(4, warmup // 3), rep=max(10, rep // 2))
+                mod_var.zero_grad(set_to_none=True)
+                patches_p.grad = None
+                torch.cuda.empty_cache()
+                _, var_comp_vram_mb = measure_peak_memory_mb(_vc_fwdbwd)
+                mod_var.zero_grad(set_to_none=True)
+                patches_p.grad = None
+
             def _v_fwd():
                 with torch.no_grad():
                     x_o, _, _ = mod_var(patches_p, batch.cu_seqlens, batch.coords, max_seqlen=max_len)
@@ -724,7 +837,7 @@ def _benchmark_encoder(
             mod_var.zero_grad(set_to_none=True)
             patches_p.grad = None
             torch.cuda.empty_cache()
-            _, var_vram_mb = measure_peak_memory_mb(_v_fwdbwd)
+            _, var_eager_vram_mb = measure_peak_memory_mb(_v_fwdbwd)
             mod_var.zero_grad(set_to_none=True)
             del patches_p, go_p
             gc.collect()
@@ -737,9 +850,15 @@ def _benchmark_encoder(
                 continue
             raise
 
-        sp_comp = sdpa_comp_fwdbwd_ms / max(var_fwdbwd_ms, 1e-6) if sdpa_comp_fwdbwd_ms is not None else None
+        var_vram_mb = var_comp_vram_mb if var_comp_vram_mb is not None else var_eager_vram_mb
+        sp_comp = (
+            sdpa_comp_fwdbwd_ms / max(var_comp_fwdbwd_ms, 1e-6)
+            if (sdpa_comp_fwdbwd_ms is not None and var_comp_fwdbwd_ms is not None)
+            else None
+        )
         sp_eager = sdpa_eager_fwdbwd_ms / max(var_fwdbwd_ms, 1e-6)
-        img_per_s = b_sz / (var_fwdbwd_ms * 1e-3)
+        best_var_ms = var_comp_fwdbwd_ms if var_comp_fwdbwd_ms is not None else var_fwdbwd_ms
+        img_per_s = b_sz / (best_var_ms * 1e-3)
 
         results.append(
             {
@@ -750,24 +869,30 @@ def _benchmark_encoder(
                 "sdpa_comp_fwdbwd_ms": sdpa_comp_fwdbwd_ms,
                 "sdpa_eager_fwd_ms": sdpa_eager_fwd_ms,
                 "sdpa_eager_fwdbwd_ms": sdpa_eager_fwdbwd_ms,
+                "var_comp_fwd_ms": var_comp_fwd_ms,
+                "var_comp_fwdbwd_ms": var_comp_fwdbwd_ms,
                 "varlen_fwd_ms": var_fwd_ms,
                 "varlen_fwdbwd_ms": var_fwdbwd_ms,
                 "img_per_s": img_per_s,
                 "sdpa_vram_mb": sdpa_vram_mb,
+                "var_comp_vram_mb": var_comp_vram_mb,
+                "var_eager_vram_mb": var_eager_vram_mb,
                 "varlen_vram_mb": var_vram_mb,
             }
         )
+        vc_mem_str = f"{var_comp_vram_mb:.1f}" if var_comp_vram_mb is not None else "N/A"
         rows.append(
             [
                 sname,
                 f"{pad_waste_pct:.1f}%",
                 f"{sdpa_comp_fwdbwd_ms:.3f}" if sdpa_comp_fwdbwd_ms is not None else "N/A",
-                f"{var_fwdbwd_ms:.3f}",
+                f"{var_comp_fwdbwd_ms:.3f}" if var_comp_fwdbwd_ms is not None else "N/A",
                 f"{sp_comp:.2f}x" if sp_comp is not None else "N/A",
                 f"{sdpa_eager_fwdbwd_ms:.3f}",
+                f"{var_fwdbwd_ms:.3f}",
                 f"{sp_eager:.2f}x",
                 f"{img_per_s:,.1f}",
-                f"{var_vram_mb:.1f} / {sdpa_vram_mb:.1f}",
+                f"{vc_mem_str} / {var_eager_vram_mb:.1f} / {sdpa_vram_mb:.1f}",
             ]
         )
 
@@ -775,17 +900,18 @@ def _benchmark_encoder(
         "Scenario",
         "Pad%",
         "SDPA+Comp(ms)",
-        "Varlen(ms)",
-        "vs Comp",
+        "Var+Comp(ms)",
+        "Comp Speedup",
         "SDPA Eager",
-        "vs Eager",
+        "Var Eager",
+        "Eager Speedup",
         "Img/s (Train)",
-        "VRAM MB (V/B)",
+        "VRAM MB (Vc/Ve/B)",
     ]
     print("\n### 3-Stage Hierarchical Vision Encoder Fwd+Bwd\n" + format_markdown_table(headers, rows))
     mod_var.cpu()
     mod_sdpa.cpu()
-    del mod_var, mod_sdpa, mod_sdpa_comp
+    del mod_var, mod_sdpa, mod_sdpa_comp, mod_var_comp
     gc.collect()
     torch.cuda.empty_cache()
     return results

@@ -159,6 +159,13 @@ TORCH_LIBRARY(varlen_transformer, m) {
         "bool needs_dw_kv=True, bool needs_dw_out=True"
         ") -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
     );
+
+    // 8. Fused 2D RoPE Table Generation
+    m.def(
+        "fused_rope2d_cos_sin("
+        "Tensor coords, Tensor inv_freq"
+        ") -> (Tensor, Tensor)"
+    );
 }
 
 TORCH_LIBRARY_IMPL(varlen_transformer, CUDA, m) {
@@ -179,6 +186,7 @@ TORCH_LIBRARY_IMPL(varlen_transformer, CUDA, m) {
     m.impl("fused_vision_self_gqa_bwd", &fused_vision_self_gqa_bwd);
     m.impl("fused_vision_sra_gqa_fwd", &fused_vision_sra_gqa_fwd);
     m.impl("fused_vision_sra_gqa_bwd", &fused_vision_sra_gqa_bwd);
+    m.impl("fused_rope2d_cos_sin", &fused_rope2d_cos_sin);
 }
 
 // =========================================================================================
@@ -531,5 +539,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("needs_dw_q") = true,
         py::arg("needs_dw_kv") = true,
         py::arg("needs_dw_out") = true
+    );
+
+    m.def(
+        "fused_rope2d_cos_sin",
+        &fused_rope2d_cos_sin,
+        "Fused 2D RoPE Table Generation (coords: (Total_L, 2) [FP32] -> (cos, sin) [FP16])",
+        py::arg("coords"),
+        py::arg("inv_freq")
     );
 }

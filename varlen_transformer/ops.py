@@ -453,6 +453,17 @@ if HAS_CUDA_EXT and _register_fake is not None:
         dw_out = torch.empty_like(w_out) if needs_dw_out else w_out.new_empty((0,))
         return dx, dx_sr, dw_q, dw_kv, dw_out
 
+    @_register_fake("varlen_transformer::fused_rope2d_cos_sin")
+    def _fused_rope2d_cos_sin_fake(
+        coords: torch.Tensor,
+        inv_freq: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del inv_freq
+        total_l = coords.shape[0]
+        cos = coords.new_empty((total_l, 64), dtype=torch.float16)
+        sin = coords.new_empty((total_l, 64), dtype=torch.float16)
+        return cos, sin
+
 
 # =========================================================================================
 # Direct Wrappers around varlen_transformer._C / torch.ops (Eager & torch.compile)
@@ -1588,12 +1599,25 @@ def varlen_vision_sra_gqa(
     )
 
 
+def fused_rope2d_cos_sin(
+    coords: torch.Tensor,
+    inv_freq: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Wrapper for fused CUDA 2D RoPE cos/sin table generation."""
+    _require_cuda_ext()
+    return _backend().fused_rope2d_cos_sin(
+        coords.contiguous(),
+        inv_freq.contiguous(),
+    )
+
+
 __all__ = [
     "HAS_CUDA_EXT",
     "fused_mha_varlen_fwd",
     "fused_mha_varlen_bwd",
     "fused_mha_varlen_rope2d_fwd",
     "fused_mha_varlen_rope2d_bwd",
+    "fused_rope2d_cos_sin",
     "prefill_to_paged_kv",
     "paged_kv_append",
     "fused_mha_varlen_decode",

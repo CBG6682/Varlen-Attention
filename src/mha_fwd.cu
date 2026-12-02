@@ -27,6 +27,101 @@ using namespace cute;
 
 // Varlen FlashAttention + Fused RoPE Forward kernel (SM75 64x64x64).
 
+namespace mha_fwd_detail {
+
+// Apply forward RoPE in registers (16x8 thread layout, 8 half elements per row step).
+template <int TILE_K, typename Element, typename FragFP16>
+__device__ __forceinline__ void apply_rope_fwd_16x8(
+    FragFP16& rTile,
+    const Element* __restrict__ cos_ptr,
+    const Element* __restrict__ sin_ptr,
+    int tile_start_pos,
+    int offset,
+    int valid_rows,
+    int row_in_step,
+    int col_vec_idx,
+    bool is_second_half
+) {
+    #pragma unroll
+    for (int m = 0; m < size<1>(rTile); ++m) {
+        const int row_in_tile = m * 16 + row_in_step;
+        const bool valid_row = (row_in_tile < valid_rows);
+        const int64_t rope_pos = valid_row
+            ? (static_cast<int64_t>(offset) + tile_start_pos + row_in_tile)
+            : int64_t{0};
+        const uint4 cos_u4 = *reinterpret_cast<const uint4*>(
+            cos_ptr + rope_pos * TILE_K + col_vec_idx * 8);
+        const uint4 sin_u4 = *reinterpret_cast<const uint4*>(
+            sin_ptr + rope_pos * TILE_K + col_vec_idx * 8);
+        apply_rope_fwd_8elem_shfl(
+            &rTile(0, m, 0),
+            reinterpret_cast<const __half2*>(&cos_u4),
+            reinterpret_cast<const __half2*>(&sin_u4),
+            is_second_half
+        );
+        if (!valid_row) {
+            cute::clear(rTile(_, m, 0));
+        }
+    }
+}
+
+// Compile-time 2-stage S2R B-pipelined GEMM step (operand A stays resident in registers).
+template <
+    int K_STEPS,
+    int STEP = 0,
+    typename TiledMMAType,
+    typename S2RCopyB,
+    typename TensorSB,
+    typename TensorRB,
+    typename FragA,
+    typename FragB,
+    typename FragAcc
+>
+__device__ __forceinline__ void gemm_b_pipelined_step(
+    TiledMMAType const& tiled_mma,
+    S2RCopyB const& s2r_b,
+    TensorSB const& tBs,
+    TensorRB& tBrB,
+    FragA const& tCrA,
+    FragB const& tCrB,
+    FragAcc& tCrAcc
+) {
+    constexpr int CURR = STEP & 1;
+    if constexpr (STEP + 1 < K_STEPS) {
+        constexpr int NEXT = (STEP + 1) & 1;
+        cute::copy(s2r_b, tBs(_, _, Int<STEP + 1>{}), tBrB(_, _, Int<NEXT>{}));
+    }
+    cute::gemm(tiled_mma, tCrA(_, _, Int<STEP>{}), tCrB(_, _, Int<CURR>{}), tCrAcc);
+    if constexpr (STEP + 1 < K_STEPS) {
+        gemm_b_pipelined_step<K_STEPS, STEP + 1>(
+            tiled_mma, s2r_b, tBs, tBrB, tCrA, tCrB, tCrAcc);
+    }
+}
+
+template <
+    int K_STEPS,
+    typename TiledMMAType,
+    typename S2RCopyB,
+    typename TensorSB,
+    typename TensorRB,
+    typename FragA,
+    typename FragB,
+    typename FragAcc
+>
+__device__ __forceinline__ void gemm_b_pipelined(
+    TiledMMAType const& tiled_mma,
+    S2RCopyB const& s2r_b,
+    TensorSB const& tBs,
+    TensorRB& tBrB,
+    FragA const& tCrA,
+    FragB const& tCrB,
+    FragAcc& tCrAcc
+) {
+    cute::copy(s2r_b, tBs(_, _, Int<0>{}), tBrB(_, _, Int<0>{}));
+    gemm_b_pipelined_step<K_STEPS, 0>(
+        tiled_mma, s2r_b, tBs, tBrB, tCrA, tCrB, tCrAcc);
+}
+
 template <
     typename Element,
     int TILE_M,
@@ -44,7 +139,7 @@ template <
     typename S2RCopyAtomB_KMajor,
     typename S2RCopyAtomB_MNMajor
 >
-__global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
+__global__ void __launch_bounds__(NUM_THREADS, 3) kernel_fused_mha_varlen_fwd(
     const Element* __restrict__ gQ_ptr,          // (Total_Lq, H_q, 64) [FP16]
     const Element* __restrict__ gK_ptr,          // (Total_Lk, H_kv, 64) [FP16]
     const Element* __restrict__ gV_ptr,          // (Total_Lk, H_kv, 64) [FP16]
@@ -66,16 +161,16 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     int64_t o_stride_l,                          // scalar: int64
     int64_t o_stride_h,                          // scalar: int64
     int64_t total_lq,                            // scalar: int64
-    int64_t l_max_q,                             // scalar: int64
-    int64_t l_max_k,                             // scalar: int64
     int H_q,                                     // scalar: int
     int H_kv,                                    // scalar: int
     float scale                                  // scalar: float (1 / sqrt(64) = 0.125)
 ) {
-    // 1. Varlen sequence bounds & coordinates
+    // 1. Varlen sequence bounds & causal-balanced coordinates
     constexpr bool HAS_ROPE = (ROPE_MODE != RopeMode::None);
 
-    const int block_q_idx = static_cast<int>(blockIdx.x);
+    const int block_q_idx = IS_CAUSAL
+        ? (static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x))
+        : static_cast<int>(blockIdx.x);
     const int head_q_idx  = static_cast<int>(blockIdx.y);
     const int seq_idx     = static_cast<int>(blockIdx.z);
 
@@ -106,7 +201,8 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     const int global_row_a = q_start_row + row_a;
     const int global_row_b = q_start_row + row_b;
 
-    const int  col_vec_idx    = tid % (TILE_K / 8);
+    const int  row_in_step    = tid >> 3;
+    const int  col_vec_idx    = tid & 7;
     const bool is_second_half = (col_vec_idx >= 4);
 
     // Offset base pointers to (seq_start, head) in (L, H, D) strided layout
@@ -118,30 +214,14 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
         ? (gLSE_ptr + static_cast<int64_t>(head_q_idx) * total_lq + q_start)
         : nullptr;
 
-    const Element* cos_q_seq_ptr = nullptr;
-    const Element* sin_q_seq_ptr = nullptr;
-    const Element* cos_k_seq_ptr = nullptr;
-    const Element* sin_k_seq_ptr = nullptr;
-    int64_t cos_q_rows = 0;
-    int64_t cos_k_rows = 0;
-
+    int q_rope_offset = 0;
+    int k_rope_offset = 0;
     if constexpr (ROPE_MODE == RopeMode::RoPE1D) {
-        const int64_t rope1d_off = static_cast<int64_t>(seq_offset) * TILE_K;
-        cos_q_seq_ptr = gCosQ_ptr + rope1d_off;
-        sin_q_seq_ptr = gSinQ_ptr + rope1d_off;
-        cos_k_seq_ptr = gCosK_ptr + rope1d_off;
-        sin_k_seq_ptr = gSinK_ptr + rope1d_off;
-        cos_q_rows    = l_max_q - static_cast<int64_t>(seq_offset);
-        cos_k_rows    = l_max_k - static_cast<int64_t>(seq_offset);
+        q_rope_offset = seq_offset;
+        k_rope_offset = seq_offset;
     } else if constexpr (ROPE_MODE == RopeMode::RoPE2D) {
-        const int64_t rope2d_q_off = static_cast<int64_t>(q_start) * TILE_K;
-        const int64_t rope2d_k_off = static_cast<int64_t>(k_start) * TILE_K;
-        cos_q_seq_ptr = gCosQ_ptr + rope2d_q_off;
-        sin_q_seq_ptr = gSinQ_ptr + rope2d_q_off;
-        cos_k_seq_ptr = gCosK_ptr + rope2d_k_off;
-        sin_k_seq_ptr = gSinK_ptr + rope2d_k_off;
-        cos_q_rows    = static_cast<int64_t>(lq_i);
-        cos_k_rows    = static_cast<int64_t>(lk_i);
+        q_rope_offset = q_start;
+        k_rope_offset = k_start;
     }
 
     // 2. Tensor & SMEM partitioning (16 KB dynamic SMEM split into two 8 KB buffers)
@@ -154,14 +234,10 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     Tensor sBuf1_V_mn = make_tensor(make_smem_ptr(sBuf1_ptr), SmemLayoutMNMajor{});
 
     // Strided THD GMEM tensors for current sequence and head
-    Tensor mQ    = make_tensor(make_gmem_ptr(q_base_ptr),    make_shape(lq_i, Int<TILE_K>{}),       make_stride(q_stride_l,  Int<1>{}));
-    Tensor mK    = make_tensor(make_gmem_ptr(k_base_ptr),    make_shape(lk_i, Int<TILE_K>{}),       make_stride(k_stride_l,  Int<1>{}));
-    Tensor mV    = make_tensor(make_gmem_ptr(v_base_ptr),    make_shape(lk_i, Int<TILE_K>{}),       make_stride(v_stride_l,  Int<1>{}));
-    Tensor mO    = make_tensor(make_gmem_ptr(o_base_ptr),    make_shape(lq_i, Int<TILE_K>{}),       make_stride(o_stride_l,  Int<1>{}));
-    Tensor mCosQ = make_tensor(make_gmem_ptr(cos_q_seq_ptr), make_shape(cos_q_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
-    Tensor mSinQ = make_tensor(make_gmem_ptr(sin_q_seq_ptr), make_shape(cos_q_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
-    Tensor mCosK = make_tensor(make_gmem_ptr(cos_k_seq_ptr), make_shape(cos_k_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
-    Tensor mSinK = make_tensor(make_gmem_ptr(sin_k_seq_ptr), make_shape(cos_k_rows, Int<TILE_K>{}), make_stride(Int<TILE_K>{}, Int<1>{}));
+    Tensor mQ = make_tensor(make_gmem_ptr(q_base_ptr), make_shape(lq_i, Int<TILE_K>{}), make_stride(q_stride_l, Int<1>{}));
+    Tensor mK = make_tensor(make_gmem_ptr(k_base_ptr), make_shape(lk_i, Int<TILE_K>{}), make_stride(k_stride_l, Int<1>{}));
+    Tensor mV = make_tensor(make_gmem_ptr(v_base_ptr), make_shape(lk_i, Int<TILE_K>{}), make_stride(v_stride_l, Int<1>{}));
+    Tensor mO = make_tensor(make_gmem_ptr(o_base_ptr), make_shape(lq_i, Int<TILE_K>{}), make_stride(o_stride_l, Int<1>{}));
 
     // Slice Q and O tiles for current block
     Tensor gQ = local_tile(mQ, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
@@ -177,46 +253,34 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     auto tOsBuf1 = thr_copy_g2r.partition_S(sBuf1);
     auto tOgO    = thr_copy_g2r.partition_D(gO);
 
-    // 16-byte aligned staging fragments for g2r -> RoPE -> r2s
+    // 16-byte aligned staging fragment for g2r -> RoPE -> r2s
     constexpr int FRAG_ELEMS = (TILE_M * TILE_K) / NUM_THREADS;
-    auto frag_layout = make_layout(shape(tQgQ));
     alignas(16) Element buf_stage[FRAG_ELEMS];
-    alignas(16) Element buf_cos[FRAG_ELEMS];
-    alignas(16) Element buf_sin[FRAG_ELEMS];
-    Tensor rStage = make_tensor(make_rmem_ptr(buf_stage), frag_layout);
-    Tensor rCos   = make_tensor(make_rmem_ptr(buf_cos),   frag_layout);
-    Tensor rSin   = make_tensor(make_rmem_ptr(buf_sin),   frag_layout);
+    Tensor rStage = make_tensor(make_rmem_ptr(buf_stage), make_layout(shape(tQgQ)));
 
-    // Precompute boundary predication
-    Tensor cTile = make_identity_tensor(make_shape(Int<TILE_M>{}, Int<TILE_K>{}));
-    Tensor tQcQ  = thr_copy_g2r.partition_S(cTile);
-    Tensor tQpQ  = make_tensor<bool>(shape(tQgQ));
-
-    const bool q_in_bounds = (q_start_row + TILE_M <= lq_i);
-    if (q_in_bounds) {
-        cute::fill(tQpQ, true);
-    } else {
-        #pragma unroll
-        for (int i = 0; i < size(tQpQ); ++i) {
-            tQpQ(i) = (q_start_row + get<0>(tQcQ(i)) < lq_i);
-        }
+    // Compact row predicates for Q and last K/V block
+    const int  valid_q_rows = lq_i - q_start_row;
+    const bool q_in_bounds  = (valid_q_rows >= TILE_M);
+    Tensor tQpQ = make_tensor<bool>(make_shape(size<1>(tQgQ), size<2>(tQgQ)));
+    #pragma unroll
+    for (int m = 0; m < size<1>(tQgQ); ++m) {
+        tQpQ(m, 0) = (m * 16 + row_in_step < valid_q_rows);
     }
 
-    int num_k_blocks = (lk_i + TILE_N - 1) / TILE_N;
+    int num_k_blocks      = (lk_i + TILE_N - 1) / TILE_N;
+    int num_full_k_blocks = lk_i / TILE_N;
     if constexpr (IS_CAUSAL) {
-        num_k_blocks = min(num_k_blocks, block_q_idx + 1);
+        num_k_blocks      = min(num_k_blocks, block_q_idx + 1);
+        num_full_k_blocks = min(num_full_k_blocks, block_q_idx);
     }
 
-    const int  last_k_block_idx = (lk_i > 0) ? ((lk_i - 1) / TILE_N) : 0;
-    const bool last_k_in_bounds = ((last_k_block_idx + 1) * TILE_N <= lk_i);
-    Tensor tKpK = make_tensor<bool>(shape(tQgQ));
-    if (last_k_in_bounds) {
-        cute::fill(tKpK, true);
-    } else {
-        #pragma unroll
-        for (int i = 0; i < size(tKpK); ++i) {
-            tKpK(i) = (last_k_block_idx * TILE_N + get<0>(tQcQ(i)) < lk_i);
-        }
+    const int  last_k_block_idx    = (lk_i > 0) ? ((lk_i - 1) / TILE_N) : 0;
+    const int  valid_last_k_rows   = lk_i - last_k_block_idx * TILE_N;
+    const bool last_k_in_bounds    = (valid_last_k_rows >= TILE_N);
+    Tensor tKpK = make_tensor<bool>(make_shape(size<1>(tQgQ), size<2>(tQgQ)));
+    #pragma unroll
+    for (int m = 0; m < size<1>(tQgQ); ++m) {
+        tKpK(m, 0) = (m * 16 + row_in_step < valid_last_k_rows);
     }
 
     // LSE output tensor and lane-leader predication
@@ -230,7 +294,11 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     tLpLSE(0, 0) = (gLSE_ptr != nullptr) && (lane_in_quad == 0) && (global_row_a < lq_i);
     tLpLSE(0, 1) = (gLSE_ptr != nullptr) && (lane_in_quad == 0) && (global_row_b < lq_i);
 
-    // TiledMMA, S2R copy atoms, and shared operand fragments
+    // TiledMMA, S2R copy atoms, and 2-stage K-step B operand fragment
+    static_assert(TILE_N == TILE_K, "Forward 2-stage B buffer assumes TILE_N == TILE_K");
+    constexpr int K_STEPS_QK = TILE_K / 8;
+    constexpr int K_STEPS_PV = TILE_N / 8;
+
     TiledMMAType tiled_mma;
     auto thr_mma = tiled_mma.get_slice(tid);
 
@@ -247,31 +315,34 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     auto tBsBuf1_s2r   = thr_s2r_b_mn.partition_S(sBuf1_V_mn);
     auto tCsBuf1_C     = thr_mma.partition_C(sBuf1);
 
-    // tCrQ holds Q; (tCrA, tCrB) are shared between S = Q@K^T and O += P@V
+    // tCrQ holds Q; tCrA holds P; 2-stage tCrB (K=16) is shared between Q@K^T and P@V
+    using SmemLayoutB2 = Layout<Shape<Int<TILE_N>, Int<16>>, Stride<Int<16>, Int<1>>>;
     Tensor tCrQ = thr_mma.partition_fragment_A(sBuf0);
     Tensor tCrA = thr_mma.partition_fragment_A(sBuf0);
-    Tensor tCrB = thr_mma.partition_fragment_B(sBuf0);
+    Tensor tCrB = thr_mma.partition_fragment_B(
+        make_tensor(make_smem_ptr(sBuf0_ptr), SmemLayoutB2{})
+    );
 
     auto tCrQ_s2r_view = thr_s2r_a.retile_D(tCrQ);
     auto tCrB_km_view  = thr_s2r_b_km.retile_D(tCrB);
     auto tCrB_mn_view  = thr_s2r_b_mn.retile_D(tCrB);
 
     // -------------------------------------------------------------------------------------
-    // 3. Accumulators, Online Softmax state & RoPE/copy helpers
+    // 3. Accumulators, Base-2 Online Softmax state & copy helpers
     // -------------------------------------------------------------------------------------
     Tensor tCrO = thr_mma.partition_fragment_C(sBuf1);
-    Tensor tCrS = thr_mma.partition_fragment_C(sBuf1);
     cute::clear(tCrO);
 
     constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
     constexpr float LOG2E   = 1.4426950408889634f;
+    constexpr float LN2     = 0.6931471805599453f;
+    const float scale_log2e = scale * LOG2E;
 
     float m_old_a = NEG_INF;
     float m_old_b = NEG_INF;
     float l_old_a = 0.0f;
     float l_old_b = 0.0f;
 
-    // Load 128-bit vector from GMEM to staging registers
     auto g2r_load = [&](auto const& tSrc, auto& rDst, auto const& pred, bool in_bounds) {
         if (in_bounds) {
             cute::copy(tiled_copy_g2r, tSrc, rDst);
@@ -281,7 +352,6 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
         }
     };
 
-    // Write 128-bit uint4 registers to swizzled SMEM
     auto r2s_store = [](auto const& rSrc, auto& tSmemD) {
         #pragma unroll
         for (int m = 0; m < size<1>(rSrc); ++m) {
@@ -292,170 +362,216 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
         }
     };
 
-    // Forward RoPE rotation in registers using __shfl_xor_sync(..., 4)
-    auto apply_rope_reg = [&]() {
-        #pragma unroll
-        for (int m = 0; m < size<1>(rStage); ++m) {
-            apply_rope_fwd_8elem_shfl(
-                &rStage(0, m, 0),
-                reinterpret_cast<const __half2*>(&rCos(0, m, 0)),
-                reinterpret_cast<const __half2*>(&rSin(0, m, 0)),
-                is_second_half
-            );
-        }
-    };
-
     // -------------------------------------------------------------------------------------
-    // 2. Prologue: load Q (+ RoPE) into tCrQ and prefetch K_0 into sBuf0
+    // 4. Prologue: load Q (+ RoPE) into tCrQ and prefetch K_0 into sBuf0
     // -------------------------------------------------------------------------------------
     g2r_load(tQgQ, rStage, tQpQ, q_in_bounds);
     if constexpr (HAS_ROPE) {
-        Tensor gCos_q = local_tile(mCosQ, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
-        Tensor gSin_q = local_tile(mSinQ, make_tile(Int<TILE_M>{}, Int<TILE_K>{}), make_coord(block_q_idx, 0));
-        g2r_load(thr_copy_g2r.partition_S(gCos_q), rCos, tQpQ, q_in_bounds);
-        g2r_load(thr_copy_g2r.partition_S(gSin_q), rSin, tQpQ, q_in_bounds);
-        apply_rope_reg();
+        apply_rope_fwd_16x8<TILE_K>(
+            rStage, gCosQ_ptr, gSinQ_ptr,
+            q_start_row, q_rope_offset, valid_q_rows,
+            row_in_step, col_vec_idx, is_second_half
+        );
     }
     r2s_store(rStage, tQsBuf0);
     __syncthreads();
 
-    // Load rotated Q from sBuf0 into tCrQ via LDSM_N
     cute::copy(s2r_copy_a, tAsBuf0_s2r, tCrQ_s2r_view);
     __syncthreads();
 
-    // Prefetch K_0 (+ RoPE) into sBuf0 for the first iteration
     if (num_k_blocks > 0) {
-        const bool k0_in_bounds = (0 < last_k_block_idx) || last_k_in_bounds;
+        const bool k0_in_bounds = (TILE_N <= lk_i);
         Tensor gK_0 = local_tile(mK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
         g2r_load(thr_copy_g2r.partition_S(gK_0), rStage, tKpK, k0_in_bounds);
         if constexpr (HAS_ROPE) {
-            Tensor gCos_0 = local_tile(mCosK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
-            Tensor gSin_0 = local_tile(mSinK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(0, 0));
-            g2r_load(thr_copy_g2r.partition_S(gCos_0), rCos, tKpK, k0_in_bounds);
-            g2r_load(thr_copy_g2r.partition_S(gSin_0), rSin, tKpK, k0_in_bounds);
-            apply_rope_reg();
+            apply_rope_fwd_16x8<TILE_K>(
+                rStage, gCosK_ptr, gSinK_ptr,
+                0, k_rope_offset, lk_i,
+                row_in_step, col_vec_idx, is_second_half
+            );
         }
         r2s_store(rStage, tQsBuf0);
         __syncthreads();
     }
 
     // -------------------------------------------------------------------------------------
-    // 3. Main loop over K/V blocks of sequence seq_idx
+    // 5. Main loop over K/V blocks (unmasked interior tiles + optional masked tail/diagonal)
     // -------------------------------------------------------------------------------------
-    for (int k_tile = 0; k_tile < num_k_blocks; ++k_tile) {
-        const int  k_start_col      = k_tile * TILE_N;
-        const bool curr_k_in_bounds = (k_tile < last_k_block_idx) || last_k_in_bounds;
+    auto run_k_tile = [&](int k_tile, auto is_masked_tag) {
+        constexpr bool IS_MASKED = decltype(is_masked_tag)::value;
+        const int k_start_col = k_tile * TILE_N;
 
-        // Compute S = Q @ K^T while prefetching V_curr
+        // Prefetch V_curr into rStage while computing GEMM 1 (S = Q @ K^T)
         Tensor gV_curr = local_tile(mV, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile, 0));
-        g2r_load(thr_copy_g2r.partition_S(gV_curr), rStage, tKpK, curr_k_in_bounds);
-
-        // Load K from sBuf0 into tCrB and compute S = Q @ K^T
-        cute::copy(s2r_copy_b_km, tBsBuf0_s2r, tCrB_km_view);
-        cute::clear(tCrS);
-        cute::gemm(tiled_mma, tCrQ, tCrB, tCrS);
-
-        // Write prefetched V_curr to sBuf1 and sync
-        r2s_store(rStage, tVsBuf1);
-        __syncthreads();
-
-        // Scale, causal mask, Online Softmax & direct register P -> tCrA
-        float m_new_a = m_old_a;
-        float m_new_b = m_old_b;
-
-        #pragma unroll
-        for (int n = 0; n < size<2>(tCrS); ++n) {
-            const int col_0 = k_start_col + n * 8 + lane_in_quad * 2;
-            const int col_1 = col_0 + 1;
-
-            const float s_a0 = (col_0 >= lk_i || (IS_CAUSAL && col_0 > global_row_a)) ? NEG_INF : (tCrS(0, 0, n) * scale);
-            const float s_a1 = (col_1 >= lk_i || (IS_CAUSAL && col_1 > global_row_a)) ? NEG_INF : (tCrS(1, 0, n) * scale);
-            const float s_b0 = (col_0 >= lk_i || (IS_CAUSAL && col_0 > global_row_b)) ? NEG_INF : (tCrS(2, 0, n) * scale);
-            const float s_b1 = (col_1 >= lk_i || (IS_CAUSAL && col_1 > global_row_b)) ? NEG_INF : (tCrS(3, 0, n) * scale);
-
-            tCrS(0, 0, n) = s_a0;
-            tCrS(1, 0, n) = s_a1;
-            tCrS(2, 0, n) = s_b0;
-            tCrS(3, 0, n) = s_b1;
-
-            m_new_a = fmaxf(m_new_a, fmaxf(s_a0, s_a1));
-            m_new_b = fmaxf(m_new_b, fmaxf(s_b0, s_b1));
-        }
-        m_new_a = quad_reduce_max_f32(m_new_a);
-        m_new_b = quad_reduce_max_f32(m_new_b);
-
-        const float alpha_a = (m_old_a == NEG_INF || m_new_a == NEG_INF) ? 0.0f : exp2f((m_old_a - m_new_a) * LOG2E);
-        const float alpha_b = (m_old_b == NEG_INF || m_new_b == NEG_INF) ? 0.0f : exp2f((m_old_b - m_new_b) * LOG2E);
-
-        float row_sum_a = 0.0f;
-        float row_sum_b = 0.0f;
-
-        #pragma unroll
-        for (int n = 0; n < size<2>(tCrS); ++n) {
-            // Rescale accumulator tCrO by alpha
-            tCrO(0, 0, n) *= alpha_a;
-            tCrO(1, 0, n) *= alpha_a;
-            tCrO(2, 0, n) *= alpha_b;
-            tCrO(3, 0, n) *= alpha_b;
-
-            const float s_a0 = tCrS(0, 0, n);
-            const float s_a1 = tCrS(1, 0, n);
-            const float s_b0 = tCrS(2, 0, n);
-            const float s_b1 = tCrS(3, 0, n);
-
-            const float p_a0 = (s_a0 == NEG_INF || m_new_a == NEG_INF) ? 0.0f : exp2f((s_a0 - m_new_a) * LOG2E);
-            const float p_a1 = (s_a1 == NEG_INF || m_new_a == NEG_INF) ? 0.0f : exp2f((s_a1 - m_new_a) * LOG2E);
-            const float p_b0 = (s_b0 == NEG_INF || m_new_b == NEG_INF) ? 0.0f : exp2f((s_b0 - m_new_b) * LOG2E);
-            const float p_b1 = (s_b1 == NEG_INF || m_new_b == NEG_INF) ? 0.0f : exp2f((s_b1 - m_new_b) * LOG2E);
-
-            row_sum_a += p_a0 + p_a1;
-            row_sum_b += p_b0 + p_b1;
-
-            // Direct register transfer tCrS -> tCrA (no SMEM, no sync)
-            tCrA(0, 0, n) = float_to_out<Element>(p_a0);
-            tCrA(1, 0, n) = float_to_out<Element>(p_a1);
-            tCrA(2, 0, n) = float_to_out<Element>(p_b0);
-            tCrA(3, 0, n) = float_to_out<Element>(p_b1);
+        if constexpr (!IS_MASKED) {
+            cute::copy(tiled_copy_g2r, thr_copy_g2r.partition_S(gV_curr), rStage);
+        } else {
+            const bool curr_k_in_bounds = (k_start_col + TILE_N <= lk_i);
+            g2r_load(thr_copy_g2r.partition_S(gV_curr), rStage, tKpK, curr_k_in_bounds);
         }
 
-        row_sum_a = quad_reduce_sum_f32(row_sum_a);
-        row_sum_b = quad_reduce_sum_f32(row_sum_b);
+        // Scope tCrS lifetime cleanly inside GEMM 1 + Online Softmax
+        {
+            Tensor tCrS = thr_mma.partition_fragment_C(sBuf1);
+            cute::clear(tCrS);
+            gemm_b_pipelined<K_STEPS_QK>(
+                tiled_mma, s2r_copy_b_km, tBsBuf0_s2r, tCrB_km_view, tCrQ, tCrB, tCrS
+            );
 
-        m_old_a = m_new_a;
-        m_old_b = m_new_b;
-        l_old_a = fmaf(l_old_a, alpha_a, row_sum_a);
-        l_old_b = fmaf(l_old_b, alpha_b, row_sum_b);
+            r2s_store(rStage, tVsBuf1);
+            __syncthreads();
 
-        // Compute O += P @ V while prefetching K_next
-        const bool has_next = (k_tile + 1 < num_k_blocks);
-        if (has_next) {
-            const bool next_k_in_bounds = (k_tile + 1 < last_k_block_idx) || last_k_in_bounds;
-            Tensor gK_next = local_tile(mK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
-            g2r_load(thr_copy_g2r.partition_S(gK_next), rStage, tKpK, next_k_in_bounds);
-            if constexpr (HAS_ROPE) {
-                Tensor gCos_next = local_tile(mCosK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
-                Tensor gSin_next = local_tile(mSinK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
-                g2r_load(thr_copy_g2r.partition_S(gCos_next), rCos, tKpK, next_k_in_bounds);
-                g2r_load(thr_copy_g2r.partition_S(gSin_next), rSin, tKpK, next_k_in_bounds);
+            float m_new_a = m_old_a;
+            float m_new_b = m_old_b;
+            float alpha_a = 0.0f;
+            float alpha_b = 0.0f;
+            float row_sum_a = 0.0f;
+            float row_sum_b = 0.0f;
+
+            if constexpr (!IS_MASKED) {
+                float tile_max_a = tCrS(0, 0, 0);
+                float tile_max_b = tCrS(2, 0, 0);
+                #pragma unroll
+                for (int n = 0; n < size<2>(tCrS); ++n) {
+                    tile_max_a = fmaxf(tile_max_a, fmaxf(tCrS(0, 0, n), tCrS(1, 0, n)));
+                    tile_max_b = fmaxf(tile_max_b, fmaxf(tCrS(2, 0, n), tCrS(3, 0, n)));
+                }
+                tile_max_a = quad_reduce_max_f32(tile_max_a);
+                tile_max_b = quad_reduce_max_f32(tile_max_b);
+
+                m_new_a = fmaxf(m_old_a, tile_max_a * scale_log2e);
+                m_new_b = fmaxf(m_old_b, tile_max_b * scale_log2e);
+                alpha_a = (m_old_a == NEG_INF) ? 0.0f : exp2f(m_old_a - m_new_a);
+                alpha_b = (m_old_b == NEG_INF) ? 0.0f : exp2f(m_old_b - m_new_b);
+
+                #pragma unroll
+                for (int n = 0; n < size<2>(tCrS); ++n) {
+                    tCrO(0, 0, n) *= alpha_a;
+                    tCrO(1, 0, n) *= alpha_a;
+                    tCrO(2, 0, n) *= alpha_b;
+                    tCrO(3, 0, n) *= alpha_b;
+
+                    const float p_a0 = exp2f(fmaf(tCrS(0, 0, n), scale_log2e, -m_new_a));
+                    const float p_a1 = exp2f(fmaf(tCrS(1, 0, n), scale_log2e, -m_new_a));
+                    const float p_b0 = exp2f(fmaf(tCrS(2, 0, n), scale_log2e, -m_new_b));
+                    const float p_b1 = exp2f(fmaf(tCrS(3, 0, n), scale_log2e, -m_new_b));
+
+                    row_sum_a += p_a0 + p_a1;
+                    row_sum_b += p_b0 + p_b1;
+
+                    tCrA(0, 0, n) = float_to_out<Element>(p_a0);
+                    tCrA(1, 0, n) = float_to_out<Element>(p_a1);
+                    tCrA(2, 0, n) = float_to_out<Element>(p_b0);
+                    tCrA(3, 0, n) = float_to_out<Element>(p_b1);
+                }
+            } else {
+                float tile_max_a = NEG_INF;
+                float tile_max_b = NEG_INF;
+                #pragma unroll
+                for (int n = 0; n < size<2>(tCrS); ++n) {
+                    const int col_0 = k_start_col + n * 8 + lane_in_quad * 2;
+                    const int col_1 = col_0 + 1;
+
+                    const float s_a0 = (col_0 >= lk_i || (IS_CAUSAL && col_0 > global_row_a)) ? NEG_INF : tCrS(0, 0, n);
+                    const float s_a1 = (col_1 >= lk_i || (IS_CAUSAL && col_1 > global_row_a)) ? NEG_INF : tCrS(1, 0, n);
+                    const float s_b0 = (col_0 >= lk_i || (IS_CAUSAL && col_0 > global_row_b)) ? NEG_INF : tCrS(2, 0, n);
+                    const float s_b1 = (col_1 >= lk_i || (IS_CAUSAL && col_1 > global_row_b)) ? NEG_INF : tCrS(3, 0, n);
+
+                    tCrS(0, 0, n) = s_a0;
+                    tCrS(1, 0, n) = s_a1;
+                    tCrS(2, 0, n) = s_b0;
+                    tCrS(3, 0, n) = s_b1;
+
+                    tile_max_a = fmaxf(tile_max_a, fmaxf(s_a0, s_a1));
+                    tile_max_b = fmaxf(tile_max_b, fmaxf(s_b0, s_b1));
+                }
+                tile_max_a = quad_reduce_max_f32(tile_max_a);
+                tile_max_b = quad_reduce_max_f32(tile_max_b);
+
+                const float m_tile_a = (tile_max_a == NEG_INF) ? NEG_INF : (tile_max_a * scale_log2e);
+                const float m_tile_b = (tile_max_b == NEG_INF) ? NEG_INF : (tile_max_b * scale_log2e);
+                m_new_a = fmaxf(m_old_a, m_tile_a);
+                m_new_b = fmaxf(m_old_b, m_tile_b);
+                alpha_a = (m_old_a == NEG_INF || m_new_a == NEG_INF) ? 0.0f : exp2f(m_old_a - m_new_a);
+                alpha_b = (m_old_b == NEG_INF || m_new_b == NEG_INF) ? 0.0f : exp2f(m_old_b - m_new_b);
+
+                #pragma unroll
+                for (int n = 0; n < size<2>(tCrS); ++n) {
+                    tCrO(0, 0, n) *= alpha_a;
+                    tCrO(1, 0, n) *= alpha_a;
+                    tCrO(2, 0, n) *= alpha_b;
+                    tCrO(3, 0, n) *= alpha_b;
+
+                    const float s_a0 = tCrS(0, 0, n);
+                    const float s_a1 = tCrS(1, 0, n);
+                    const float s_b0 = tCrS(2, 0, n);
+                    const float s_b1 = tCrS(3, 0, n);
+
+                    const float p_a0 = (s_a0 == NEG_INF || m_new_a == NEG_INF) ? 0.0f : exp2f(fmaf(s_a0, scale_log2e, -m_new_a));
+                    const float p_a1 = (s_a1 == NEG_INF || m_new_a == NEG_INF) ? 0.0f : exp2f(fmaf(s_a1, scale_log2e, -m_new_a));
+                    const float p_b0 = (s_b0 == NEG_INF || m_new_b == NEG_INF) ? 0.0f : exp2f(fmaf(s_b0, scale_log2e, -m_new_b));
+                    const float p_b1 = (s_b1 == NEG_INF || m_new_b == NEG_INF) ? 0.0f : exp2f(fmaf(s_b1, scale_log2e, -m_new_b));
+
+                    row_sum_a += p_a0 + p_a1;
+                    row_sum_b += p_b0 + p_b1;
+
+                    tCrA(0, 0, n) = float_to_out<Element>(p_a0);
+                    tCrA(1, 0, n) = float_to_out<Element>(p_a1);
+                    tCrA(2, 0, n) = float_to_out<Element>(p_b0);
+                    tCrA(3, 0, n) = float_to_out<Element>(p_b1);
+                }
             }
+
+            row_sum_a = quad_reduce_sum_f32(row_sum_a);
+            row_sum_b = quad_reduce_sum_f32(row_sum_b);
+
+            m_old_a = m_new_a;
+            m_old_b = m_new_b;
+            l_old_a = fmaf(l_old_a, alpha_a, row_sum_a);
+            l_old_b = fmaf(l_old_b, alpha_b, row_sum_b);
         }
 
-        // Load transposed V via LDSM_T from sBuf1 into tCrB and compute O += P @ V
-        cute::copy(s2r_copy_b_mn, tBsBuf1_s2r, tCrB_mn_view);
-        cute::gemm(tiled_mma, tCrA, tCrB, tCrO);
-
-        // Apply RoPE and write K_next to sBuf0
-        if (has_next) {
-            if constexpr (HAS_ROPE) {
-                apply_rope_reg();
+        // Compute O += P @ V while prefetching K_next (interior tiles only; masked tile is always last)
+        if constexpr (!IS_MASKED) {
+            const bool has_next = (k_tile + 1 < num_k_blocks);
+            const int next_k_start = (k_tile + 1) * TILE_N;
+            if (has_next) {
+                const bool next_k_in_bounds = (next_k_start + TILE_N <= lk_i);
+                Tensor gK_next = local_tile(mK, make_tile(Int<TILE_N>{}, Int<TILE_K>{}), make_coord(k_tile + 1, 0));
+                g2r_load(thr_copy_g2r.partition_S(gK_next), rStage, tKpK, next_k_in_bounds);
             }
-            r2s_store(rStage, tQsBuf0);
+
+            gemm_b_pipelined<K_STEPS_PV>(
+                tiled_mma, s2r_copy_b_mn, tBsBuf1_s2r, tCrB_mn_view, tCrA, tCrB, tCrO
+            );
+
+            if (has_next) {
+                if constexpr (HAS_ROPE) {
+                    apply_rope_fwd_16x8<TILE_K>(
+                        rStage, gCosK_ptr, gSinK_ptr,
+                        next_k_start, k_rope_offset, lk_i - next_k_start,
+                        row_in_step, col_vec_idx, is_second_half
+                    );
+                }
+                r2s_store(rStage, tQsBuf0);
+            }
+        } else {
+            gemm_b_pipelined<K_STEPS_PV>(
+                tiled_mma, s2r_copy_b_mn, tBsBuf1_s2r, tCrB_mn_view, tCrA, tCrB, tCrO
+            );
         }
         __syncthreads();
+    };
+
+    for (int k_tile = 0; k_tile < num_full_k_blocks; ++k_tile) {
+        run_k_tile(k_tile, std::false_type{});
+    }
+    if (num_full_k_blocks < num_k_blocks) {
+        run_k_tile(num_full_k_blocks, std::true_type{});
     }
 
     // -------------------------------------------------------------------------------------
-    // 4. Epilogue: normalize O, store LSE, stage O via sBuf1 -> gO
+    // 6. Epilogue: normalize O, convert base-2 m_old to ln LSE, stage O via sBuf1 -> gO
     // -------------------------------------------------------------------------------------
     const float inv_l_a = (l_old_a > 0.0f && m_old_a != NEG_INF) ? __fdividef(1.0f, l_old_a) : 0.0f;
     const float inv_l_b = (l_old_b > 0.0f && m_old_b != NEG_INF) ? __fdividef(1.0f, l_old_b) : 0.0f;
@@ -468,14 +584,12 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
         tCrO(3, 0, n) *= inv_l_b;
     }
 
-    // Store FP32 LSE with lane-leader predication when backward buffer is requested
     if (gLSE_ptr != nullptr) {
-        tLrLSE(0, 0) = (l_old_a > 0.0f && m_old_a != NEG_INF) ? (m_old_a + __logf(l_old_a)) : NEG_INF;
-        tLrLSE(0, 1) = (l_old_b > 0.0f && m_old_b != NEG_INF) ? (m_old_b + __logf(l_old_b)) : NEG_INF;
+        tLrLSE(0, 0) = (l_old_a > 0.0f && m_old_a != NEG_INF) ? fmaf(m_old_a, LN2, __logf(l_old_a)) : NEG_INF;
+        tLrLSE(0, 1) = (l_old_b > 0.0f && m_old_b != NEG_INF) ? fmaf(m_old_b, LN2, __logf(l_old_b)) : NEG_INF;
         cute::copy_if(CopyAtomLSE{}, tLpLSE, tLrLSE, tLgLSE);
     }
 
-    // Convert FP32 accumulator to FP16 -> R2S into swizzled sBuf1 -> 128-bit S2G
     Tensor rO_fp16 = make_tensor<Element>(shape(tCrO));
     #pragma unroll
     for (int i = 0; i < size(tCrO); ++i) {
@@ -484,7 +598,6 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
     cute::copy(rO_fp16, tCsBuf1_C);
     __syncthreads();
 
-    // S2G: vectorized 128-bit store from swizzled sBuf1 to gO
     if (q_in_bounds) {
         cute::copy(tiled_copy_g2r, tOsBuf1, tOgO);
     } else {
@@ -493,8 +606,6 @@ __global__ void __launch_bounds__(NUM_THREADS) kernel_fused_mha_varlen_fwd(
 }
 
 // Internal host launcher parameterized by RopeMode
-
-namespace mha_fwd_detail {
 
 void launch_fused_mha_varlen_fwd_impl(
     const at::Tensor& q,                                     // (Total_Lq, H_q, 64) [FP16]
@@ -581,8 +692,6 @@ void launch_fused_mha_varlen_fwd_impl(
     const Element* sin_q_ptr = nullptr;
     const Element* cos_k_ptr = nullptr;
     const Element* sin_k_ptr = nullptr;
-    int64_t l_max_q = 0;
-    int64_t l_max_k = 0;
 
     auto validate_rope_table = [&](const at::Tensor& t, const char* name) {
         TORCH_CHECK(t.is_cuda() && t.device() == q.device(), name, " must be a CUDA tensor on the same device as q");
@@ -601,8 +710,6 @@ void launch_fused_mha_varlen_fwd_impl(
         if (Total_Lq > 0 || Total_Lk > 0) {
             TORCH_CHECK(cos_q->size(0) > 0, "cos and sin must have positive L_max for non-empty sequences");
         }
-        l_max_q   = cos_q->size(0);
-        l_max_k   = l_max_q;
         cos_q_ptr = reinterpret_cast<const Element*>(cos_q->data_ptr<at::Half>());
         sin_q_ptr = reinterpret_cast<const Element*>(sin_q->data_ptr<at::Half>());
         cos_k_ptr = cos_q_ptr;
@@ -625,8 +732,6 @@ void launch_fused_mha_varlen_fwd_impl(
             cos_k->size(0) == Total_Lk && sin_k->size(0) == Total_Lk,
             "cos_k and sin_k must have shape (Total_Lk, 64) for RoPE2D"
         );
-        l_max_q   = Total_Lq;
-        l_max_k   = Total_Lk;
         cos_q_ptr = reinterpret_cast<const Element*>(cos_q->data_ptr<at::Half>());
         sin_q_ptr = reinterpret_cast<const Element*>(sin_q->data_ptr<at::Half>());
         cos_k_ptr = reinterpret_cast<const Element*>(cos_k->data_ptr<at::Half>());
@@ -761,8 +866,6 @@ void launch_fused_mha_varlen_fwd_impl(
                 o_stride_l,
                 o_stride_h,
                 Total_Lq,
-                l_max_q,
-                l_max_k,
                 static_cast<int>(H_q),
                 static_cast<int>(H_kv),
                 scale

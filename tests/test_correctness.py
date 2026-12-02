@@ -53,6 +53,7 @@ from varlen_transformer import (
     fused_mha_varlen_fwd,
     fused_mha_varlen_rope2d_bwd,
     fused_mha_varlen_rope2d_fwd,
+    fused_rope2d_cos_sin,
     pack_images_zorder,
     paged_kv_append,
     prefill_to_paged_kv,
@@ -234,6 +235,30 @@ def test_rope_and_2d_kernels(quick: bool = False, device: Optional[torch.device]
     dot2_0 = torch.einsum("qhd,khd->qkh", rope2.apply(q_2d, cq0, sq0), rope2.apply(k_2d, ck0, sk0))
     dot2_1 = torch.einsum("qhd,khd->qkh", rope2.apply(q_2d, cq1, sq1), rope2.apply(k_2d, ck1, sk1))
     all_passed &= check_allclose("rope2d.translation_invariance", dot2_0, dot2_1, atol=1e-4, rtol=1e-4)[0]
+
+    # CUDA fused_rope2d_cos_sin FP16 parity (1D packed, 3D batched, fractional, empty)
+    def _rope2d_ref_fp32(coords_t: torch.Tensor, inv_f: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        c_f = coords_t.float()
+        f_f = inv_f.float()
+        fy = c_f[..., 0:1] * f_f
+        fx = c_f[..., 1:2] * f_f
+        fr = torch.cat((fy, fx), dim=-1)
+        emb = torch.cat((fr, fr), dim=-1)
+        return emb.cos().half(), emb.sin().half()
+
+    for r_tag, c_shape in [("odd_17", (17, 2)), ("large_1025", (1025, 2)), ("batched_3x25", (3, 25, 2))]:
+        coords_t = (torch.rand(c_shape, device=dev, dtype=torch.float32) - 0.25) * 64.0
+        c_act, s_act = rope2(coords_t, dtype=torch.float16)
+        c_ref, s_ref = _rope2d_ref_fp32(coords_t, rope2.inv_freq)
+        all_passed &= check_allclose(f"rope2d.cuda_{r_tag}_cos", c_act, c_ref, atol=2e-3, rtol=2e-3)[0]
+        all_passed &= check_allclose(f"rope2d.cuda_{r_tag}_sin", s_act, s_ref, atol=2e-3, rtol=2e-3)[0]
+        if coords_t.dim() == 2:
+            c_dir, s_dir = fused_rope2d_cos_sin(coords_t, rope2.inv_freq)
+            all_passed &= bool(torch.equal(c_act, c_dir) and torch.equal(s_act, s_dir))
+
+    coords_emp = torch.empty((0, 2), device=dev, dtype=torch.float32)
+    c_emp, s_emp = rope2(coords_emp, dtype=torch.float16)
+    all_passed &= (c_emp.shape == (0, head_dim)) and (s_emp.shape == (0, head_dim))
 
     # --- 1C. Core 2D RoPE CUDA Kernels ---
     if quick:
@@ -944,6 +969,19 @@ def test_2d_vision_modules(quick: bool = False, device: Optional[torch.device] =
     )[0]
     all_passed &= _check_module_grads("vision_self2d.sdpa", vself_var, vself_sdpa, atol=5e-2, rtol=5e-2)
 
+    # Precomputed (cos, sin) path parity on VarlenVisionSelfAttention2D
+    cos_a_pre, sin_a_pre = rope2(batch_a.coords, dtype=torch.float16)
+    grads_a_coords = [p.grad.detach().clone() for p in vself_var.parameters()]
+    dx_a_coords = x_a_v.grad.detach().clone()
+    vself_var.zero_grad(set_to_none=True)
+    x_a_v.grad = None
+    out_a_pre = vself_var(x_a_v, batch_a.cu_seqlens, max_seqlen=batch_a.max_seqlen, cos=cos_a_pre, sin=sin_a_pre)
+    out_a_pre.backward(go_a)
+    all_passed &= check_allclose("vision_self2d.precomp_out", out_a_pre, out_av, atol=1e-6, rtol=1e-6)[0]
+    all_passed &= check_allclose("vision_self2d.precomp_dx", x_a_v.grad, dx_a_coords, atol=1e-6, rtol=1e-6)[0]
+    for p_idx, (p, g_prev) in enumerate(zip(vself_var.parameters(), grads_a_coords)):
+        all_passed &= check_allclose(f"vision_self2d.precomp_pg{p_idx}", p.grad, g_prev, atol=1e-6, rtol=1e-6)[0]
+
     # --- 6b. VarlenVisionSRAAttention2D (sr_ratio in (2, 4[, 8])) ---
     sr_ratios = (2, 4) if quick else (2, 4, 8)
     for sr_r in sr_ratios:
@@ -1001,6 +1039,32 @@ def test_2d_vision_modules(quick: bool = False, device: Optional[torch.device] =
         )[0]
         all_passed &= _check_module_grads(f"vision_sra{sr_r}.sdpa", vsra_var, vsra_sdpa, atol=6e-2, rtol=6e-2)
 
+        # Precomputed RoPE2D path parity on VarlenVisionSRAAttention2D
+        cu_k_pre = torch.div(batch_sr.cu_seqlens, g_size, rounding_mode="floor").to(dtype=torch.int32)
+        coords_k_pre = batch_sr.coords.reshape(-1, g_size, 2).mean(dim=1)
+        cq_pre, sq_pre = rope2(batch_sr.coords, dtype=torch.float16)
+        ck_pre, sk_pre = rope2(coords_k_pre, dtype=torch.float16)
+        grads_s_coords = [p.grad.detach().clone() for p in vsra_var.parameters()]
+        dx_s_coords = xs_v.grad.detach().clone()
+        vsra_var.zero_grad(set_to_none=True)
+        xs_v.grad = None
+        out_s_pre = vsra_var(
+            xs_v,
+            batch_sr.cu_seqlens,
+            max_seqlen=batch_sr.max_seqlen,
+            cu_seqlens_k=cu_k_pre,
+            max_seqlen_k=max_lk,
+            cos_q=cq_pre,
+            sin_q=sq_pre,
+            cos_k=ck_pre,
+            sin_k=sk_pre,
+        )
+        out_s_pre.backward(go_s)
+        all_passed &= check_allclose(f"vision_sra{sr_r}.precomp_out", out_s_pre, out_sv, atol=1e-6, rtol=1e-6)[0]
+        all_passed &= check_allclose(f"vision_sra{sr_r}.precomp_dx", xs_v.grad, dx_s_coords, atol=1e-6, rtol=1e-6)[0]
+        for p_idx, (p, g_prev) in enumerate(zip(vsra_var.parameters(), grads_s_coords)):
+            all_passed &= check_allclose(f"vision_sra{sr_r}.precomp_pg{p_idx}", p.grad, g_prev, atol=1e-6, rtol=1e-6)[0]
+
     # --- 6c. VarlenVisionBlock (sr=1 Self and sr=2 SRA) ---
     for sr_blk in (1, 2):
         b_v = VarlenVisionBlock(d_model, h_q, h_kv, sr_ratio=sr_blk, mlp_ratio=4.0).to(device=dev, dtype=torch.float16)
@@ -1020,6 +1084,41 @@ def test_2d_vision_modules(quick: bool = False, device: Optional[torch.device] =
         all_passed &= check_allclose(f"vision_block_sr{sr_blk}.ref_out", out_bv, out_br, atol=2.5e-2, rtol=2.5e-2)[0]
         all_passed &= check_allclose(f"vision_block_sr{sr_blk}.ref_dx", xb_v.grad, xb_r.grad, atol=5e-2, rtol=5e-2)[0]
         all_passed &= _check_module_grads(f"vision_block_sr{sr_blk}.ref", b_v, b_r, atol=6e-2, rtol=6e-2)
+
+        # Precomputed RoPE2D path parity on VarlenVisionBlock
+        grads_b_coords = [p.grad.detach().clone() for p in b_v.parameters()]
+        dx_b_coords = xb_v.grad.detach().clone()
+        b_v.zero_grad(set_to_none=True)
+        xb_v.grad = None
+        cq_bv, sq_bv = rope2(batch_a.coords, dtype=torch.float16)
+        if sr_blk > 1:
+            gs_bv = sr_blk * sr_blk
+            cuk_bv = torch.div(batch_a.cu_seqlens, gs_bv, rounding_mode="floor").to(dtype=torch.int32)
+            ck_bv, sk_bv = rope2(batch_a.coords.reshape(-1, gs_bv, 2).mean(dim=1), dtype=torch.float16)
+            out_b_pre = b_v(
+                xb_v,
+                batch_a.cu_seqlens,
+                max_seqlen=batch_a.max_seqlen,
+                cu_seqlens_k=cuk_bv,
+                max_seqlen_k=batch_a.max_seqlen // gs_bv,
+                cos_q=cq_bv,
+                sin_q=sq_bv,
+                cos_k=ck_bv,
+                sin_k=sk_bv,
+            )
+        else:
+            out_b_pre = b_v(
+                xb_v,
+                batch_a.cu_seqlens,
+                max_seqlen=batch_a.max_seqlen,
+                cos_q=cq_bv,
+                sin_q=sq_bv,
+            )
+        out_b_pre.backward(go_b)
+        all_passed &= check_allclose(f"vision_block_sr{sr_blk}.precomp_out", out_b_pre, out_bv, atol=1e-6, rtol=1e-6)[0]
+        all_passed &= check_allclose(f"vision_block_sr{sr_blk}.precomp_dx", xb_v.grad, dx_b_coords, atol=1e-6, rtol=1e-6)[0]
+        for p_idx, (p, g_prev) in enumerate(zip(b_v.parameters(), grads_b_coords)):
+            all_passed &= check_allclose(f"vision_block_sr{sr_blk}.precomp_pg{p_idx}", p.grad, g_prev, atol=1e-6, rtol=1e-6)[0]
 
         with torch.no_grad():
             xb_pad, cb_pad, sb_len = _pad_2d_vision_tensors(
@@ -1103,14 +1202,14 @@ def test_2d_vision_modules(quick: bool = False, device: Optional[torch.device] =
 
 
 # =========================================================================================
-# Group 7: All 17 TORCH_LIBRARY FakeTensors & torch.compile(fullgraph=True)
+# Group 7: All 18 TORCH_LIBRARY FakeTensors & torch.compile(fullgraph=True)
 # =========================================================================================
 
 def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.device] = None) -> bool:
-    """Verify all 17 TORCH_LIBRARY ops, FakeTensor specs, and `torch.compile(fullgraph=True)`."""
+    """Verify all 18 TORCH_LIBRARY ops, FakeTensor specs, and `torch.compile(fullgraph=True)`."""
     del quick
     print("\n" + "=" * 84)
-    print("7. Testing All 17 TORCH_LIBRARY FakeTensors & torch.compile(fullgraph=True)")
+    print("7. Testing All 18 TORCH_LIBRARY FakeTensors & torch.compile(fullgraph=True)")
     print("=" * 84)
     dev = device or _require_gpu_and_ext()
     all_passed = True
@@ -1120,6 +1219,7 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
         "fused_mha_varlen_bwd",
         "fused_mha_varlen_rope2d_fwd",
         "fused_mha_varlen_rope2d_bwd",
+        "fused_rope2d_cos_sin",
         "prefill_to_paged_kv",
         "paged_kv_append",
         "fused_mha_varlen_decode",
@@ -1139,7 +1239,7 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
     missing_c = [op for op in expected_ops if not hasattr(_C_ext, op)]
     missing_ns = [op for op in expected_ops if not hasattr(ns, op)]
     ops_present_ok = (len(missing_c) == 0) and (len(missing_ns) == 0)
-    print(f"[{'PASS' if ops_present_ok else 'FAIL'}] all_17_ops_registered               missing_C={missing_c} missing_ns={missing_ns}")
+    print(f"[{'PASS' if ops_present_ok else 'FAIL'}] all_18_ops_registered               missing_C={missing_c} missing_ns={missing_ns}")
     all_passed &= ops_present_ok
 
     try:
@@ -1161,6 +1261,8 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
             sin2_q = torch.empty((tot_l, d), device=dev, dtype=torch.float16)
             cos2_k = torch.empty((tot_lk, d), device=dev, dtype=torch.float16)
             sin2_k = torch.empty((tot_lk, d), device=dev, dtype=torch.float16)
+            coords2_in = torch.empty((tot_l, 2), device=dev, dtype=torch.float32)
+            inv_f2 = torch.empty((16,), device=dev, dtype=torch.float32)
 
             q = torch.empty((tot_l, hq, d), device=dev, dtype=torch.float16)
             k = torch.empty((tot_lk, hkv, d), device=dev, dtype=torch.float16)
@@ -1172,6 +1274,7 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
             dq2, dk2, dv2 = ns.fused_mha_varlen_rope2d_bwd(
                 o2, q, k, v, o2, lse2, cu_q, cu_k, 64, cos2_q, sin2_q, cos2_k, sin2_k, False
             )
+            cr2, sr2 = ns.fused_rope2d_cos_sin(coords2_in, inv_f2)
 
             kc = torch.empty((24, 16, hkv, d), device=dev, dtype=torch.float16)
             vc = torch.empty((24, 16, hkv, d), device=dev, dtype=torch.float16)
@@ -1228,6 +1331,8 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
                 and o2.shape == (tot_l, hq, d)
                 and lse2.shape == (hq, tot_l)
                 and dq2.shape == q.shape and dk2.shape == k.shape and dv2.shape == v.shape
+                and cr2.shape == (tot_l, d) and sr2.shape == (tot_l, d)
+                and cr2.dtype == torch.float16 and sr2.dtype == torch.float16
                 and od.shape == (B, hq, d)
                 and go.shape == x.shape and gdx.shape == x.shape
                 and gdwqkv.shape == w_qkv.shape and gdwout.shape == w_out.shape
@@ -1239,7 +1344,7 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
                 and so.shape == x.shape and sdx.shape == x.shape and sdsr.shape == xsr.shape
                 and sdwq.shape == w_q.shape and sdwkv.shape == w_kv_vis.shape and sdwout.shape == w_out.shape
             )
-            print(f"[{'PASS' if fake_ok else 'FAIL'}] faketensor.all_17_ops                ok={fake_ok}")
+            print(f"[{'PASS' if fake_ok else 'FAIL'}] faketensor.all_18_ops                ok={fake_ok}")
             all_passed &= fake_ok
 
     # torch.compile(fullgraph=True) parity test on 1D & 2D modules (explicit max_seqlen)
@@ -1258,6 +1363,16 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
     mod_c1 = VarlenCrossAttention1D(d_c, hq_c, hkv_c).to(device=dev, dtype=torch.float16)
     mod_v2 = VarlenVisionSelfAttention2D(d_c, hq_c, hkv_c).to(device=dev, dtype=torch.float16)
     mod_sr = VarlenVisionSRAAttention2D(d_c, hq_c, hkv_c, sr_ratio=2).to(device=dev, dtype=torch.float16)
+    mod_enc = VarlenHierarchicalVisionEncoder(
+        in_channels=3,
+        patch_size=4,
+        stage_dims=(64, 128),
+        stage_depths=(1, 1),
+        stage_num_heads_q=(1, 2),
+        stage_num_heads_kv=(1, 1),
+        stage_sr_ratios=(2, 1),
+        mlp_ratio=2.0,
+    ).to(device=dev, dtype=torch.float16)
 
     xc = torch.randn((tot_c, d_c), device=dev, dtype=torch.float16)
     cu_kc, max_kc = _make_cu_seqlens([8, 24], dev)
@@ -1265,25 +1380,37 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
     coords_c = torch.rand((tot_c, 2), device=dev, dtype=torch.float32) * 16.0
     go_c = torch.randn_like(xc) * 0.1
 
+    imgs_ec = [torch.randn((3, 16, 16), device=dev, dtype=torch.float16) * 0.5, torch.randn((3, 16, 32), device=dev, dtype=torch.float16) * 0.5]
+    batch_ec = pack_images_zorder(imgs_ec, patch_size=4, block_align=mod_enc.required_block_align)
+    go_ec = torch.randn((batch_ec.patches.shape[0] // 4, 128), device=dev, dtype=torch.float16) * 0.1
+
     compile_targets = [
-        ("compile.Self1D", mod_s1, lambda fn: fn(xc, cu_c, max_seqlen=max_c, rope_1d=rope1_c)),
-        ("compile.Cross1D", mod_c1, lambda fn: fn(xc, xkc, cu_c, cu_kc, max_seqlen_q=max_c, max_seqlen_k=max_kc)),
-        ("compile.VisionSelf2D", mod_v2, lambda fn: fn(xc, cu_c, coords_c, rope2_c, max_seqlen=max_c)),
-        ("compile.VisionSRA2D", mod_sr, lambda fn: fn(xc, cu_c, coords_c, rope2_c, max_seqlen=max_c)),
+        ("compile.Self1D", mod_s1, lambda fn: fn(xc, cu_c, max_seqlen=max_c, rope_1d=rope1_c), go_c, 1e-3, 2e-3),
+        ("compile.Cross1D", mod_c1, lambda fn: fn(xc, xkc, cu_c, cu_kc, max_seqlen_q=max_c, max_seqlen_k=max_kc), go_c, 1e-3, 2e-3),
+        ("compile.VisionSelf2D", mod_v2, lambda fn: fn(xc, cu_c, coords_c, rope2_c, max_seqlen=max_c), go_c, 1e-3, 2e-3),
+        ("compile.VisionSRA2D", mod_sr, lambda fn: fn(xc, cu_c, coords_c, rope2_c, max_seqlen=max_c), go_c, 1e-3, 2e-3),
+        (
+            "compile.VisionEncoder",
+            mod_enc,
+            lambda fn: fn(batch_ec.patches, batch_ec.cu_seqlens, batch_ec.coords, max_seqlen=batch_ec.max_seqlen)[0],
+            go_ec,
+            2e-3,
+            5e-3,
+        ),
     ]
 
-    for label, mod, caller in compile_targets:
+    for label, mod, caller, grad_out_t, fwd_tol, grad_tol in compile_targets:
         try:
             comp_mod = torch.compile(mod, fullgraph=True, dynamic=False)
             # Run reference eager Fwd+Bwd first (cloned inputs/grads)
             mod.zero_grad(set_to_none=True)
             out_e = caller(mod)
-            out_e.backward(go_c)
+            out_e.backward(grad_out_t)
             grads_e = [p.grad.detach().clone() for p in mod.parameters()]
 
             mod.zero_grad(set_to_none=True)
             out_c = caller(comp_mod)
-            out_c.backward(go_c)
+            out_c.backward(grad_out_t)
             grads_c = [p.grad.detach().clone() for p in mod.parameters()]
         except (RuntimeError, ImportError) as exc:
             msg = str(exc).lower()
@@ -1292,9 +1419,9 @@ def test_torch_library_and_compile(quick: bool = False, device: Optional[torch.d
                 continue
             raise
 
-        all_passed &= check_allclose(f"{label}.fwd", out_c, out_e, atol=1e-3, rtol=1e-3)[0]
+        all_passed &= check_allclose(f"{label}.fwd", out_c, out_e, atol=fwd_tol, rtol=fwd_tol)[0]
         for idx, (gc, ge) in enumerate(zip(grads_c, grads_e)):
-            all_passed &= check_allclose(f"{label}.pgrad_{idx}", gc, ge, atol=2e-3, rtol=2e-3)[0]
+            all_passed &= check_allclose(f"{label}.pgrad_{idx}", gc, ge, atol=grad_tol, rtol=grad_tol)[0]
 
     return all_passed
 

@@ -5,6 +5,8 @@ from typing import Optional, Tuple, Union
 import torch
 import torch.nn as nn
 
+from varlen_transformer.ops import HAS_CUDA_EXT, fused_rope2d_cos_sin
+
 
 def _is_compiling() -> bool:
     compiler = getattr(torch, "compiler", None)
@@ -247,15 +249,25 @@ class RoPE2D(nn.Module):
         if coords.shape[-1] != 2:
             raise ValueError(f"Expected coords last dimension == 2 (y, x), got shape {tuple(coords.shape)}")
 
-        coords_f = coords.to(dtype=torch.float32)
-        inv_freq = self.inv_freq.to(device=coords.device, dtype=torch.float32)
+        inv_freq = (
+            self.inv_freq
+            if (self.inv_freq.device == coords.device and self.inv_freq.dtype == torch.float32)
+            else self.inv_freq.to(device=coords.device, dtype=torch.float32)
+        )
 
+        if HAS_CUDA_EXT and self.head_dim == 64 and dtype == torch.float16 and coords.is_cuda:
+            lead_shape = coords.shape[:-1]
+            coords_2d = coords.to(dtype=torch.float32).reshape(-1, 2).contiguous()
+            cos_2d, sin_2d = fused_rope2d_cos_sin(coords_2d, inv_freq)
+            return cos_2d.view(*lead_shape, 64), sin_2d.view(*lead_shape, 64)
+
+        coords_f = coords.to(dtype=torch.float32)
         freqs_y = coords_f[..., 0].unsqueeze(-1) * inv_freq
         freqs_x = coords_f[..., 1].unsqueeze(-1) * inv_freq
         freqs = torch.cat((freqs_y, freqs_x), dim=-1)
-        emb = torch.cat((freqs, freqs), dim=-1)
-
-        return emb.cos().to(dtype=dtype).contiguous(), emb.sin().to(dtype=dtype).contiguous()
+        cos_h = freqs.cos().to(dtype=dtype)
+        sin_h = freqs.sin().to(dtype=dtype)
+        return torch.cat((cos_h, cos_h), dim=-1).contiguous(), torch.cat((sin_h, sin_h), dim=-1).contiguous()
 
     def apply(
         self,

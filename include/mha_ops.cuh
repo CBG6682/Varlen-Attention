@@ -432,3 +432,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_vis
     bool needs_dw_kv = true,        // compute dw_kv
     bool needs_dw_out = true        // compute dw_out
 );
+
+// 6. Fused 2D RoPE Table Generation (coords: (Total_L, 2) [FP32], inv_freq: (16,) [FP32])
+// Outputs: (cos: (Total_L, 64) [FP16], sin: (Total_L, 64) [FP16])
+std::tuple<at::Tensor, at::Tensor> fused_rope2d_cos_sin(
+    const at::Tensor& coords,       // (Total_L, 2) [FP32]
+    const at::Tensor& inv_freq      // (16,) [FP32]
+);
