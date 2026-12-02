@@ -154,11 +154,9 @@ def _save_vision_plot(
         metric_base_comp="sdpa_comp_fwdbwd_ms",
         metric_base_eager="sdpa_eager_fwdbwd_ms",
         metric_varlen="varlen_fwdbwd_ms",
-        metric_varlen_comp="var_comp_fwdbwd_ms",
         title="VisionSRAAttention2D Fwd+Bwd Latency (Lower is Better)",
         ylabel="Latency (ms)",
         varlen_label="Varlen Vision (Eager)",
-        varlen_comp_label="Varlen Vision + Compile",
     )
     _plot_vision_subplot(
         axes[1, 0],
@@ -613,15 +611,14 @@ def _benchmark_sra2d(
         gc.collect()
         torch.cuda.empty_cache()
 
-        var_vram_mb = var_comp_vram_mb if var_comp_vram_mb is not None else var_eager_vram_mb
+        var_vram_mb = var_eager_vram_mb
         sp_comp = (
-            sdpa_comp_fwdbwd_ms / max(var_comp_fwdbwd_ms, 1e-6)
-            if (sdpa_comp_fwdbwd_ms is not None and var_comp_fwdbwd_ms is not None)
+            sdpa_comp_fwdbwd_ms / max(var_fwdbwd_ms, 1e-6)
+            if sdpa_comp_fwdbwd_ms is not None
             else None
         )
         sp_eager = sdpa_eager_fwdbwd_ms / max(var_fwdbwd_ms, 1e-6)
-        best_var_ms = var_comp_fwdbwd_ms if var_comp_fwdbwd_ms is not None else var_fwdbwd_ms
-        tflops = compute_tflops(flops_fwdbwd, best_var_ms)
+        tflops = compute_tflops(flops_fwdbwd, var_fwdbwd_ms)
 
         results.append(
             {
@@ -647,11 +644,11 @@ def _benchmark_sra2d(
                 f"{tot_tok}->{int(seqlens_k.sum().item())}",
                 f"{pad_waste_pct:.1f}%",
                 f"{sdpa_comp_fwdbwd_ms:.3f}" if sdpa_comp_fwdbwd_ms is not None else "N/A",
-                f"{var_comp_fwdbwd_ms:.3f}" if var_comp_fwdbwd_ms is not None else "N/A",
+                f"{var_fwdbwd_ms:.3f}",
                 f"{sp_comp:.2f}x" if sp_comp is not None else "N/A",
                 f"{sdpa_eager_fwdbwd_ms:.3f}",
-                f"{var_fwdbwd_ms:.3f}",
                 f"{sp_eager:.2f}x",
+                f"{var_comp_fwdbwd_ms:.3f}" if var_comp_fwdbwd_ms is not None else "N/A",
                 f"{tflops:.2f}",
                 f"{var_vram_mb:.1f} / {sdpa_vram_mb:.1f}",
             ]
@@ -662,11 +659,11 @@ def _benchmark_sra2d(
         "Lq->Lk",
         "Pad%",
         "SDPA+Comp(ms)",
-        "Var+Comp(ms)",
-        "Comp Speedup",
+        "Var Eager(ms)",
+        "vs Comp",
         "SDPA Eager",
-        "Var Eager",
-        "Eager Speedup",
+        "vs Eager",
+        "Var+Comp(ms)",
         "TFLOP/s",
         "VRAM MB (V/B)",
     ]

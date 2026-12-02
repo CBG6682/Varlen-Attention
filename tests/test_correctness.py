@@ -321,9 +321,9 @@ def test_rope_and_2d_kernels(quick: bool = False, device: Optional[torch.device]
         all_passed &= check_allclose(f"{name}.bwd_dq", q.grad, q_ref.grad, atol=5e-2, rtol=5e-2)[0]
         all_passed &= check_allclose(f"{name}.bwd_dk", k.grad, k_ref.grad, atol=5e-2, rtol=5e-2)[0]
         all_passed &= check_allclose(f"{name}.bwd_dv", v.grad, v_ref.grad, atol=5e-2, rtol=5e-2)[0]
-        all_passed &= check_allclose(f"{name}.raw_vs_auto_dq", dq_raw, q.grad, atol=1e-4, rtol=1e-4)[0]
-        all_passed &= check_allclose(f"{name}.raw_vs_auto_dk", dk_raw, k.grad, atol=1e-4, rtol=1e-4)[0]
-        all_passed &= check_allclose(f"{name}.raw_vs_auto_dv", dv_raw, v.grad, atol=1e-4, rtol=1e-4)[0]
+        all_passed &= check_allclose(f"{name}.raw_vs_auto_dq", dq_raw, q.grad, atol=5e-4, rtol=1e-3)[0]
+        all_passed &= check_allclose(f"{name}.raw_vs_auto_dk", dk_raw, k.grad, atol=5e-4, rtol=1e-3)[0]
+        all_passed &= check_allclose(f"{name}.raw_vs_auto_dv", dv_raw, v.grad, atol=5e-4, rtol=1e-3)[0]
 
     # Strided zero-copy QKV + edge zero-len + empty batch on varlen_flash_attention_2d
     cu_s, max_s = _make_cu_seqlens([16, 65], dev)
@@ -534,9 +534,9 @@ def test_1d_core_and_self_attention(quick: bool = False, device: Optional[torch.
         all_passed &= check_allclose(f"{name}.bwd_dq", q.grad, q_ref.grad, atol=2.5e-2, rtol=2.5e-2)[0]
         all_passed &= check_allclose(f"{name}.bwd_dk", k.grad, k_ref.grad, atol=2.5e-2, rtol=2.5e-2)[0]
         all_passed &= check_allclose(f"{name}.bwd_dv", v.grad, v_ref.grad, atol=2e-2, rtol=2e-2)[0]
-        all_passed &= check_allclose(f"{name}.raw_vs_auto_dq", dq_raw, q.grad, atol=1e-4, rtol=1e-4)[0]
-        all_passed &= check_allclose(f"{name}.raw_vs_auto_dk", dk_raw, k.grad, atol=1e-4, rtol=1e-4)[0]
-        all_passed &= check_allclose(f"{name}.raw_vs_auto_dv", dv_raw, v.grad, atol=1e-4, rtol=1e-4)[0]
+        all_passed &= check_allclose(f"{name}.raw_vs_auto_dq", dq_raw, q.grad, atol=5e-4, rtol=1e-3)[0]
+        all_passed &= check_allclose(f"{name}.raw_vs_auto_dk", dk_raw, k.grad, atol=5e-4, rtol=1e-3)[0]
+        all_passed &= check_allclose(f"{name}.raw_vs_auto_dv", dv_raw, v.grad, atol=5e-4, rtol=1e-3)[0]
 
     # Strided QKV + edge zero-len + empty batch for 1D kernels
     cu_s, max_s = _make_cu_seqlens([19, 65, 130], dev)

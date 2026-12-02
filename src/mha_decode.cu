@@ -264,7 +264,6 @@ kernel_fused_mha_varlen_decode_splitk(
     float l_local = 0.0f;
 
     auto load_tile = [&](int tile_idx, auto& rK_buf, auto& rV_buf, auto& rCos_buf, auto& rSin_buf) {
-        const int token_base = split_start + tile_idx * TILE_K_TOKENS;
         const int physical_page = block_table_seq[split_start_page + tile_idx];
         const int64_t kv_page_off =
             (static_cast<int64_t>(physical_page) * TILE_K_TOKENS * H_kv + head_kv_idx) * HEAD_DIM;
@@ -293,6 +292,7 @@ kernel_fused_mha_varlen_decode_splitk(
         }
 
         if constexpr (HAS_ROPE) {
+            const int token_base = split_start + tile_idx * TILE_K_TOKENS;
             const int64_t rope_tile_off = static_cast<int64_t>(offset + token_base) * HEAD_DIM;
             Tensor gCos_tile = make_tensor(
                 make_gmem_ptr(cos_ptr + rope_tile_off),

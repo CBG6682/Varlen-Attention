@@ -276,7 +276,6 @@ __global__ void __launch_bounds__(NUM_THREADS, 3) kernel_fused_mha_varlen_fwd(
 
     const int  last_k_block_idx    = (lk_i > 0) ? ((lk_i - 1) / TILE_N) : 0;
     const int  valid_last_k_rows   = lk_i - last_k_block_idx * TILE_N;
-    const bool last_k_in_bounds    = (valid_last_k_rows >= TILE_N);
     Tensor tKpK = make_tensor<bool>(make_shape(size<1>(tQgQ), size<2>(tQgQ)));
     #pragma unroll
     for (int m = 0; m < size<1>(tQgQ); ++m) {

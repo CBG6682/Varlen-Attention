@@ -1449,15 +1449,15 @@ void launch_fused_mha_varlen_bwd_impl(
     const int64_t num_k_blocks = (max_seqlen_k + TILE_N - 1) / TILE_N;
     const int64_t num_groups = H_q / H_kv;
     const int64_t base_ctas = num_k_blocks * B * H_kv;
-    const bool parallel_hq = (base_ctas < 160) && (num_groups > 1);
+    const bool parallel_hq = (base_ctas < 64) && (num_groups > 1);
     const int64_t hq_ctas = num_k_blocks * B * (parallel_hq ? H_q : H_kv);
 
     int split_q = 1;
-    if (hq_ctas < 160 && B > 0) {
+    if ((base_ctas < 64) && (hq_ctas < 80) && B > 0) {
         const int64_t avg_lq = (Total_Lq + B - 1) / B;
         const int64_t avg_q_blocks = (avg_lq + TILE_M - 1) / TILE_M;
         const int64_t max_splits = std::max<int64_t>(1, std::min<int64_t>(8, avg_q_blocks / 4));
-        const int64_t needed_splits = (160 + hq_ctas - 1) / hq_ctas;
+        const int64_t needed_splits = (80 + hq_ctas - 1) / hq_ctas;
         split_q = static_cast<int>(std::min(max_splits, needed_splits));
     }
     const bool split_kv = parallel_hq || (split_q > 1);
