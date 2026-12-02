@@ -22,9 +22,9 @@
 
 <div align="center">
 
-| **6.37x** | **20.39x** | **8.82x** | **8.54x** |
+| **2.83x** | **13.48x** | **4.41x** | **1.66x** |
 |:---:|:---:|:---:|:---:|
-| faster 1D cross-attn training | faster paged `L_q=1` decode | faster E2E generation TPOT | faster 2D vision SRA (-91% VRAM) |
+| faster 1D fwd (`1.57x` Fwd+Bwd) | faster paged `L_q=1` decode | faster E2E generation TPOT | faster 2D vision (`1.07x` encoder) |
 
 </div>
 
@@ -57,79 +57,85 @@
 
 > [!NOTE]
 > **Environment:** Measured on **NVIDIA Tesla T4 (15 GB, `SM75`)** with **PyTorch `2.14.1+cu130`**, **CUDA `13.0`**, Driver `580.82.07`, FP16 precision, `head_dim = 64`, `bias = False`.
-> **Baseline:** Weight-matched `SDPA*` modules compiled with `torch.compile(backend="inductor")`, using `8`-element aligned FP16 additive padding masks (`SDPBackend.EFFICIENT_ATTENTION` verified) on padded batches. All `Varlen*` modules run in **pure Eager** mode.
+> **Test Condition & Baseline:** All benchmarks below run with **`0.0%` padding** (equal sequence lengths / image resolutions per batch) so comparisons isolate raw kernel, projection, and positional-encoding speed without padding-waste inflation (`attn_mask = None` on `SDPA*`). Weight-matched `SDPA*` baselines run compiled with `torch.compile(backend="inductor")` (`SDPBackend.EFFICIENT_ATTENTION` verified); `Varlen*` runs in pure Eager mode unless noted otherwise (`Var+Comp` on 2D SRA and 3-Stage Vision Encoder).
 
 ### 1D Self-Attention and Cross-Attention training (`bench_training.py`)
 
 **Self-Attention 1D (`Fwd+Bwd`, `H_q = 16, H_kv = 4, D = 64, causal = True, RoPE1D`)**
 
-| Dist | `B` | `MaxLen` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| skewed | 4 | 508 | 39.8% | 2.922 | **1.580** | 1.85x | 3.269 | 2.27 | **54.1** / 79.4 (-32%) |
-| skewed | 4 | 1945 | 59.9% | 16.214 | **5.883** | 2.76x | 18.771 | 5.24 | **90.9** / 235.9 (-61%) |
-| skewed | 8 | 481 | 61.7% | 4.654 | **1.926** | 2.42x | 5.871 | 1.87 | **58.8** / 127.0 (-54%) |
-| skewed | 8 | 2020 | 59.2% | 33.410 | **12.305** | 2.72x | 39.132 | 5.44 | **160.6** / 445.4 (-64%) |
-| skewed | 16 | 471 | 72.1% | 8.577 | **2.403** | **3.57x** | 10.965 | 1.63 | **71.0** / 222.7 (**-68%**) |
-| skewed | 16 | 1015 | 53.8% | 24.123 | **10.646** | 2.27x | 29.745 | 4.10 | **177.5** / 445.6 (-60%) |
-| skewed | 16 | 2041 | 52.0% | 71.063 | **31.988** | 2.22x | 82.823 | **5.65** | **337.9** / 863.7 (-61%) |
-| uniform | 8 | 1381 | 41.3% | 20.441 | **11.258** | 1.82x | 24.522 | 4.52 | **157.4** / 314.8 (-50%) |
-| uniform | 16 | 1794 | 50.3% | 62.461 | **25.233** | 2.48x | 74.383 | 4.55 | **310.7** / 764.5 (-59%) |
+| Dist | `B` | `MaxLen` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fixed | 4 | 512 | 0.0% | 3.984 | **2.544** | **1.57x** | 3.431 | **1.35x** | 2.96 | **70.0** / 79.5 (-12%) |
+| fixed | 4 | 1024 | 0.0% | 6.761 | **6.437** | 1.05x | 8.139 | 1.26x | 4.67 | **110.3** / 132.3 (-17%) |
+| fixed | 4 | 2048 | 0.0% | 18.978 | **18.068** | 1.05x | 21.664 | 1.20x | **6.66** | **190.8** / 236.8 (-19%) |
+| fixed | 8 | 512 | 0.0% | 5.388 | **4.973** | 1.08x | 6.697 | 1.35x | 3.03 | **110.3** / 132.3 (-17%) |
+| fixed | 8 | 1024 | 0.0% | 13.594 | **12.933** | 1.05x | 16.328 | 1.26x | 4.65 | **190.8** / 236.8 (-19%) |
+| fixed | 8 | 2048 | 0.0% | 38.280 | **36.450** | 1.05x | 43.962 | 1.21x | 6.60 | **351.8** / 445.9 (-21%) |
+| fixed | 16 | 512 | 0.0% | 10.949 | **10.386** | 1.05x | 13.812 | 1.33x | 2.90 | **190.8** / 236.8 (-19%) |
+| fixed | 16 | 1024 | 0.0% | 27.237 | **26.688** | 1.02x | 33.596 | 1.26x | 4.51 | **351.8** / 445.9 (-21%) |
+| fixed | 16 | 2048 | 0.0% | 81.138 | **80.801** | 1.00x | 94.320 | 1.17x | 5.96 | **673.8** / 863.9 (**-22%**) |
 
-*(Forward-only Self-Attention reaches **5.59x** speedup over compiled SDPA at `B=16, MaxLen=471` and up to **7.10 TFLOP/s** at `B=4, MaxLen=1945`.)*
+*(Forward-only Self-Attention delivers **1.09x–2.83x** speedup over compiled SDPA, **1.43x–2.22x** over eager SDPA, and up to **8.01 TFLOP/s** at `B = 4, MaxLen = 2048`.)*
 
 **Cross-Attention 1D (`Fwd+Bwd`, `H_q = 16, H_kv = 4, D = 64, context_dim = 1024`)**
 
-| `B` | `MaxLq` / `Lk` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
-| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | 104 / 301 | 18.2% | 1.927 | **0.987** | 1.95x | 1.636 | 1.20 | **127.3** / 131.4 (-3%) |
-| 8 | 495 / 1009 | 55.9% | 10.127 | **3.325** | 3.05x | 10.416 | 3.76 | **162.2** / 262.5 (-38%) |
-| 8 | 992 / 1940 | 61.8% | 30.149 | **4.731** | **6.37x** | 30.757 | **4.17** | **192.3** / 408.4 (**-53%**) |
-| 16 | 512 / 1017 | 60.4% | 20.015 | **4.670** | 4.29x | 20.221 | 2.89 | **198.1** / 416.9 (-52%) |
+| `B` | `MaxLq` / `Lk` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 512 / 1024 | 0.0% | 5.274 | **4.323** | **1.22x** | 5.365 | 1.24x | 6.95 | **276.9** / 296.1 (-6%) |
+| 8 | 512 / 1024 | 0.0% | 10.474 | **8.781** | 1.19x | 10.787 | 1.23x | 6.85 | **329.1** / 372.3 (-12%) |
+| 8 | 1024 / 2048 | 0.0% | 32.199 | **26.718** | 1.21x | 33.461 | **1.25x** | **9.00** | **433.3** / 524.8 (**-17%**) |
+| 16 | 512 / 1024 | 0.0% | 20.218 | **19.502** | 1.04x | 21.869 | 1.12x | 6.17 | **433.3** / 524.8 (**-17%**) |
 
 <p align="center">
   <img src="assets/bench_1d_training.png" alt="1D Self-Attention and Cross-Attention training latency and peak VRAM comparison on Tesla T4" width="90%">
 </p>
 
-**Result analysis:** Padded `SDPA` wastes quadratic compute across both query and key padding tokens (`B * MaxLen` or `B * MaxLq * MaxLk`) and materializes full padded activation tensors for backward pass. Packing sequences eliminates padding computation and cuts activation memory by **50–68%** in Self-Attention and **38–53%** in Cross-Attention at high skew. Cross-Attention gains an even larger speedup (**6.37x**) than causal Self-Attention because every padded `(query, key)` pair in bidirectional cross-attention contributes full attention work in the baseline.
+**Result analysis:** Even with `0.0%` padding (zero wasted tokens on the baseline), pure eager `Varlen` modules outperform `torch.compile` + `SDPA` across every tested 1D Self-Attention and Cross-Attention configuration (**1.00x–1.57x** Fwd+Bwd and **1.09x–2.83x** Fwd-only for Self-Attention; **1.04x–1.22x** reaching **9.00 TFLOP/s** for Cross-Attention) while reducing peak VRAM by **12–22%** and **6–17%**, respectively. Fusing `RoPE1D` and eliminating intermediate reshaped/expanded `QKV` activations avoids redundant global memory traffic compared to standard PyTorch projections.
 
 ---
 
 ### 1D Inference — Paged Decode and End-to-End Generation (`bench_inference.py`)
 
-**Cold-L2 Paged Decode Attention (`L_q = 1`, `H_q = 32, H_kv = 8, D = 64, RoPE1D`)**
+**Cold-L2 Paged Decode Attention (`L_q = 1`, `H_q = 32, H_kv = 8, D = 64, RoPE1D`, `Pad = 0.0%`)**
 
-| Dist | `B` | `MaxK` | `TotalLk` | `SDPA+Comp` (ms) ↓ | `Paged Eager` (ms) ↓ | vs Comp ↑ | vs Eager ↑ | BW (GB/s) ↑ | Throughput (tok/s) ↑ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| uniform | 1 | 38 | 38 | 0.159 | **0.008** | **20.39x** | 7.10x | 11.0 | 128,074 |
-| skewed | 1 | 68 | 68 | 0.395 | **0.020** | 19.34x | 8.64x | 7.2 | 48,905 |
-| skewed | 1 | 3712 | 3712 | 0.943 | **0.109** | 8.62x | 7.64x | 69.6 | 9,145 |
-| skewed | 8 | 996 | 5286 | 1.057 | **0.098** | 10.80x | 9.81x | 111.3 | 81,726 |
-| skewed | 8 | 3923 | 11989 | 1.959 | **0.186** | 10.52x | 10.68x | 132.1 | 42,941 |
-| skewed | 32 | 126 | 1546 | 0.270 | **0.033** | 8.26x | 6.33x | 104.9 | 979,432 |
-| skewed | 32 | 1018 | 15593 | 1.731 | **0.173** | 10.02x | 10.75x | **186.4** | 185,219 |
-| skewed | 64 | 128 | 3970 | 0.503 | **0.065** | 7.73x | 7.71x | 133.0 | **983,284** |
-| skewed | 64 | 1021 | 17934 | 3.829 | **0.205** | 18.71x | **18.13x** | 182.0 | 312,647 |
-| skewed | 64 | 4050 | 86245 | 14.720 | **2.487** | 5.92x | 5.89x | 71.2 | 25,735 |
-| uniform | 64 | 4080 | 143272 | 15.006 | **4.460** | 3.36x | 3.36x | 65.9 | 14,350 |
+| Dist | `B` | `MaxK` | `TotalLk` | `SDPA+Comp` (ms) ↓ | `Paged Eager` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | BW (GB/s) ↑ | Throughput (tok/s) ↑ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fixed | 1 | 128 | 128 | 0.385 | **0.037** | 10.35x | 0.130 | 3.49x | 7.3 | 26,916 |
+| fixed | 1 | 256 | 256 | 0.359 | **0.027** | **13.48x** | 0.088 | 3.31x | 20.0 | 37,560 |
+| fixed | 1 | 1024 | 1024 | 0.377 | **0.049** | 7.73x | 0.219 | 4.50x | 43.2 | 20,519 |
+| fixed | 1 | 4096 | 4096 | 0.911 | **0.117** | 7.80x | 0.757 | 6.48x | 71.9 | 8,559 |
+| fixed | 8 | 128 | 1024 | 0.238 | **0.036** | 6.56x | 0.116 | 3.20x | 59.6 | 220,459 |
+| fixed | 8 | 2048 | 16384 | 1.518 | **0.191** | 7.94x | 1.473 | **7.70x** | 175.8 | 41,841 |
+| fixed | 8 | 4096 | 32768 | 1.718 | **0.371** | 4.63x | 1.764 | 4.75x | 180.8 | 21,537 |
+| fixed | 32 | 128 | 4096 | 0.358 | **0.062** | 5.80x | 0.205 | 3.31x | 140.1 | **518,135** |
+| fixed | 32 | 1024 | 32768 | 1.605 | **0.348** | 4.62x | 1.662 | 4.78x | **193.8** | 92,073 |
+| fixed | 32 | 4096 | 131072 | 6.815 | **4.095** | 1.66x | 6.900 | 1.68x | 65.6 | 7,815 |
+| fixed | 64 | 128 | 8192 | 0.580 | **0.145** | 3.99x | 0.457 | 3.15x | 119.0 | 440,044 |
+| fixed | 64 | 1024 | 65536 | 3.457 | **0.702** | 4.92x | 3.445 | 4.90x | 191.8 | 91,108 |
+| fixed | 64 | 2048 | 131072 | 7.002 | **3.715** | 1.88x | 6.986 | 1.88x | 72.4 | 17,226 |
+| fixed | 64 | 4096 | 262144 | 14.103 | **8.923** | 1.58x | 14.318 | 1.60x | 60.2 | 7,172 |
 
 **End-to-End Prefill (`TTFT`) + 32-Step Generation (`TPOT`) + Peak VRAM (`H_q = 32, H_kv = 8, embed_dim = 2048`)**
 
 | `B` | `MaxL` | Pad (%) | Base TTFT (ms) ↓ | Ours TTFT (ms) ↓ | Base TPOT (ms) ↓ | Ours TPOT (ms) ↓ | Base E2E (ms) ↓ | Ours E2E (ms) ↓ | E2E VRAM (`Ours` / `Base`, MB) ↓ |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 207 | 0.0% | **0.46** | 0.61 (0.75x) | 0.463 | **0.119** (3.90x) | 15.38 | **4.22** (3.65x) | **55.4** / 56.7 (-2%) |
-| 1 | 1002 | 0.0% | 2.23 | **1.13** (1.98x) | 0.468 | **0.136** (3.43x) | 15.73 | **5.92** (2.66x) | **72.0** / 77.9 (-8%) |
-| 4 | 1988 | 41.3% | 14.21 | **8.05** (1.77x) | 1.313 | **0.219** (5.99x) | 56.69 | **14.87** (3.81x) | **150.1** / 265.7 (-43%) |
-| 16 | 998 | 56.6% | 22.54 | **11.37** (1.98x) | 2.356 | **0.303** (7.78x) | 98.10 | **21.05** (4.66x) | **209.4** / 473.2 (-56%) |
-| 32 | 125 | 65.4% | 4.29 | **1.18** (**3.64x**) | 0.835 | **0.200** (4.18x) | 31.02 | **8.67** (3.58x) | **88.8** / 159.3 (-44%) |
-| 32 | 511 | 65.4% | 19.38 | **8.02** (2.42x) | 2.391 | **0.302** (7.91x) | 96.30 | **17.99** (5.35x) | **187.7** / 483.4 (-61%) |
-| 64 | 510 | 65.6% | 39.64 | **15.01** (2.64x) | 4.646 | **0.527** (**8.82x**) | 188.12 | **32.33** (**5.82x**) | **321.6** / 915.6 (**-65%**) |
-| 96 | 255 | 62.1% | 27.60 | **11.65** (2.37x) | 3.769 | **0.502** (7.51x) | 149.42 | **27.87** (5.36x) | **274.8** / 699.7 (-61%) |
+| 1 | 1024 | 0.0% | 2.28 | **0.99** (2.31x) | 0.413 | **0.137** (3.02x) | 15.86 | **6.02** (**2.63x**) | **71.4** / 78.3 (-9%) |
+| 1 | 2048 | 0.0% | 3.18 | **2.48** (1.28x) | 0.462 | **0.181** (2.55x) | 18.68 | **9.59** (1.95x) | **91.4** / 105.3 (-13%) |
+| 4 | 1024 | 0.0% | 7.35 | 7.35 (1.00x) | 0.718 | **0.207** (3.46x) | 29.20 | **13.52** (2.16x) | **131.8** / 159.3 (-17%) |
+| 4 | 2048 | 0.0% | 17.97 | **16.48** (1.09x) | 1.288 | **0.314** (4.10x) | 58.38 | **26.71** (2.19x) | **211.8** / 267.3 (-21%) |
+| 8 | 1024 | 0.0% | 14.94 | **13.51** (1.11x) | 1.240 | **0.308** (4.03x) | 54.03 | **23.55** (2.29x) | **212.3** / 267.3 (-21%) |
+| 16 | 256 | 0.0% | 6.21 | **3.79** (1.64x) | 0.724 | **0.216** (3.36x) | 28.35 | **12.64** (2.24x) | **133.3** / 159.3 (-16%) |
+| 16 | 1024 | 0.0% | 25.26 | **22.70** (1.11x) | 2.233 | **0.507** (**4.41x**) | 97.19 | **39.13** (2.48x) | **375.3** / 483.3 (-22%) |
+| 32 | 512 | 0.0% | 22.31 | **21.03** (1.06x) | 2.312 | **0.573** (4.04x) | 96.45 | **39.72** (2.43x) | **375.4** / 483.4 (-22%) |
+| 64 | 256 | 0.0% | 21.42 | **20.18** (1.06x) | 2.486 | **0.650** (3.83x) | 102.14 | **40.16** (2.54x) | **379.5** / 483.5 (-22%) |
+| 64 | 512 | 0.0% | 46.83 | **42.56** (1.10x) | 4.564 | **1.090** (4.19x) | 194.67 | **78.09** (2.49x) | **699.5** / 915.5 (**-24%**) |
+| 96 | 256 | 0.0% | 31.89 | **29.65** (1.08x) | 3.623 | **0.895** (4.05x) | 148.72 | **58.56** (2.54x) | **543.6** / 699.6 (-22%) |
 
 <p align="center">
   <img src="assets/bench_1d_inference.png" alt="Inference paged decode latency, E2E TTFT/TPOT, and peak VRAM comparison on Tesla T4" width="90%">
 </p>
 
-**Result analysis:** In `L_q = 1` decoding, speedups reach **18.7x–20.4x** for short-to-medium contexts because paged decoding removes Python dispatch overhead and avoids concatenating or expanding GQA key/value heads across steps. At very large KV lengths (`TotalLk > 86K` at `B = 64, MaxK = 4080`), decode becomes memory-bandwidth bound on T4 (`3.36x–5.92x`), matching the active-token reduction ratio between paged reads and padded GQA expansion. End-to-end generation (`32` steps) achieves up to **8.82x** faster TPOT and **5.82x** lower total latency with **65%** lower peak VRAM, while only a single short prompt (`B = 1, MaxL = 207, Pad = 0%`) shows slightly slower prefill (`0.61 ms` vs `0.46 ms`) yet still finishes `3.65x` faster end-to-end thanks to fast decode steps.
+**Result analysis:** At `0.0%` padding, `L_q = 1` paged decoding runs **1.58x–13.48x** faster than compiled batched `SDPA` (reaching **193.8 GB/s** effective bandwidth and **518,135 tok/s**) because it reads paged KV blocks directly with fused `RoPE1D` and avoids per-step KV concatenation and GQA head expansion. Across full prefill + 32-step generation, TPOT accelerates **2.55x–4.41x** and total E2E latency drops **1.95x–2.63x** with **9–24%** lower peak VRAM across all batch sizes and sequence lengths.
 
 ---
 
@@ -137,38 +143,40 @@
 
 **`VarlenVisionSelfAttention2D` (`Fwd+Bwd`, `d_model = 512, H_q = 8, H_kv = 2, patch_size = 16`)**
 
-| Scenario | Tokens | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Mix 128-384 (B=16)` | 2432 | 73.6% | 8.700 | **1.684** | 5.17x | 8.121 | 3.59 | **43.7** / 220.8 (-80%) |
-| `Mix 128-512 (B=16)` | 3584 | 78.1% | 22.796 | **3.144** | **7.25x** | 19.228 | 5.57 | **55.3** / 490.0 (**-89%**) |
-| `Mix Rect (B=12)` | 3136 | 66.0% | 10.767 | **2.446** | 4.40x | 9.693 | 4.33 | **50.8** / 249.7 (-80%) |
-| `Unif 384 (B=8)` | 4608 | 0.0% | 3.697 | **3.671** | 1.01x | 4.541 | 5.18 | **66.2** / 79.4 (-17%) |
-| `Unif 512 (B=8)` | 8192 | 0.0% | **8.980** | 9.200 | 0.98x | 10.436 | **6.54** | **101.6** / 125.4 (-19%) |
+| Scenario | Tokens | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `128x128 (B=16)` | 1024 | 0.0% | 1.254 | **0.760** | 1.65x | 1.610 | **2.12x** | 0.62 | **29.3** / 33.8 (-13%) |
+| `256x256 (B=16)` | 4096 | 0.0% | 3.209 | **1.934** | **1.66x** | 2.888 | 1.49x | 3.89 | **61.3** / 72.8 (-16%) |
+| `256x384 (B=12)` | 4608 | 0.0% | 2.957 | **2.606** | 1.13x | 3.719 | 1.43x | 4.87 | **66.4** / 80.5 (-18%) |
+| `384x384 (B=8)` | 4608 | 0.0% | 3.616 | **3.158** | 1.14x | 4.381 | 1.39x | 6.02 | **66.4** / 79.5 (-16%) |
+| `512x512 (B=8)` | 8192 | 0.0% | 8.739 | **7.631** | 1.15x | 10.451 | 1.37x | 7.88 | **102.6** / 126.1 (**-19%**) |
+| `768x768 (B=4)` | 9216 | 0.0% | 18.343 | **16.128** | 1.14x | 20.197 | 1.25x | **9.44** | **114.8** / 140.3 (-18%) |
 
 **`VarlenVisionSRAAttention2D` (`Fwd+Bwd`, `d_model = 256, H_q = 4, H_kv = 2, patch_size = 4`)**
 
-| Scenario | `Lq -> Lk` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `SR4 Mix 64-256 (B=12)` | 8448 -> 528 | 82.8% | 9.660 | **2.912** | 3.32x | 12.784 | 1.50 | **61.7** / 261.8 (-76%) |
-| `SR4 Mix 64-384 (B=8)` | 13056 -> 816 | 82.3% | 29.697 | **5.384** | 5.52x | 27.502 | 3.77 | **85.5** / 709.8 (-88%) |
-| `SR4 Unif 256 (B=8)` | 32768 -> 2048 | 0.0% | **7.234** | 7.831 | 0.92x | 9.363 | 3.84 | **178.4** / 181.8 (-2%) |
-| `SR2 Mix 64-256 (B=12)` | 8448 -> 2112 | 82.8% | 31.926 | **3.738** | **8.54x** | 27.025 | 4.67 | **63.2** / 676.2 (**-91%**) |
-| `SR2 Unif 256 (B=8)` | 32768 -> 8192 | 0.0% | **16.957** | 18.610 | 0.91x | 19.959 | **6.46** | **188.9** / 197.7 (-4%) |
+| Scenario | `Lq -> Lk` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Var Eager` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | `Var+Comp` (ms) ↓ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SR4 128x128 (B=16)` | 16384 -> 1024 | 0.0% | 3.038 | **2.201** | 1.38x | 3.365 | **1.53x** | 2.963 | 1.71 | **86.8** / 102.8 (**-16%**) |
+| `SR4 192x256 (B=12)` | 36864 -> 2304 | 0.0% | 7.181 | 7.253 | 0.99x | 9.859 | 1.36x | **7.107** | 3.50 | **182.4** / 203.1 (-10%) |
+| `SR4 256x256 (B=8)` | 32768 -> 2048 | 0.0% | 7.418 | 6.988 | 1.06x | 10.039 | 1.44x | **6.836** | 4.30 | **164.6** / 182.8 (-10%) |
+| `SR4 384x384 (B=4)` | 36864 -> 2304 | 0.0% | 12.810 | 12.360 | 1.04x | 15.582 | 1.26x | **12.118** | 6.16 | **182.9** / 203.3 (-10%) |
+| `SR2 128x128 (B=16)` | 16384 -> 4096 | 0.0% | 5.560 | **3.643** | **1.53x** | 5.159 | 1.42x | 4.998 | 4.13 | **97.5** / 109.6 (-11%) |
+| `SR2 256x256 (B=8)` | 32768 -> 8192 | 0.0% | 16.662 | 14.739 | 1.13x | 19.159 | 1.30x | **14.622** | **8.16** | **174.2** / 198.4 (-12%) |
 
 **`VarlenHierarchicalVisionEncoder` (`Fwd+Bwd`, 3 stages `128 -> 256 -> 512`, `sr = (4, 2, 1)`, depths `(2, 2, 2)`)**
 
-| Scenario | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | Img/s ↑ | VRAM (`V` / `B`, MB) ↓ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Mix MultiRes (B=16)` | 79.7% | 53.158 | **15.613** | 3.40x | 70.330 | **1,024.8** | **255.4** / 964.9 (-74%) |
-| `Mix HighRes (B=8)` | 79.5% | 74.015 | **19.793** | **3.74x** | 92.492 | 404.2 | **274.8** / 1080.5 (**-75%**) |
-| `Mix Rect (B=12)` | 70.0% | 52.980 | **19.812** | 2.67x | 68.852 | 605.7 | **329.4** / 925.7 (-64%) |
-| `Unif 256 (B=8)` | 0.0% | **30.743** | 34.150 | 0.90x | 39.056 | 234.3 | 534.6 / **513.2** (+4%) |
+| Scenario | Pad (%) | `SDPA+Comp` (ms) ↓ | `Var+Comp` (ms) ↓ | Comp Speedup ↑ | `SDPA Eager` (ms) ↓ | `Var Eager` (ms) ↓ | Eager Speedup ↑ | Img/s ↑ | VRAM (`Vc` / `Ve` / `B`, MB) ↓ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `128x128 (B=16)` | 0.0% | 12.750 | **12.448** | 1.02x | 17.316 | 14.818 | 1.17x | **1,285.4** | **282.3** / 289.8 / 288.4 (-2%) |
+| `192x256 (B=12)` | 0.0% | 32.154 | **30.102** | **1.07x** | 41.597 | 34.628 | **1.20x** | 398.6 | **574.1** / 591.7 / 586.8 (-2%) |
+| `256x256 (B=8)` | 0.0% | 29.864 | **28.528** | 1.05x | 38.674 | 32.760 | 1.18x | 280.4 | **508.5** / 524.9 / 520.8 (-2%) |
+| `384x384 (B=4)` | 0.0% | 40.849 | **38.832** | 1.05x | 50.583 | 43.384 | 1.17x | 103.0 | **574.1** / 591.7 / 584.5 (-2%) |
 
 <p align="center">
   <img src="assets/bench_vision.png" alt="2D Vision Self2D, SRA2D, and 3-Stage Hierarchical Encoder latency and VRAM on Tesla T4" width="90%">
 </p>
 
-**Result analysis:** Multi-resolution and rectangular vision batches exhibit extreme quadratic token imbalance (`66–83%` padding waste in standard batched attention). Z-order packed execution avoids computing attention over dummy patches, yielding **4.40x–8.54x** speedups on standalone layers (**80–91%** less VRAM) and **2.67x–3.74x** speedups across the full 3-stage encoder (**64–75%** less VRAM, saving ~`806 MB` on `Mix HighRes`). On fixed-resolution `Unif 256/512` batches (`0%` padding), packed varlen still beats eager `SDPA` (`1.07x–1.24x`), while `torch.compile` edges slightly ahead (`0.90x–0.98x`) because Inductor fuses surrounding `LayerNorm`, `GELU`, and MLP ops when zero padding is present.
+**Result analysis:** With `0.0%` padding (`attn_mask = None` on the baseline), `VarlenVisionSelfAttention2D` outperforms compiled `SDPA` across every resolution from `128x128` to `768x768` (**1.13x–1.66x** vs compiled `SDPA`, **1.25x–2.12x** vs eager `SDPA`, reaching **9.44 TFLOP/s**) with **13–19%** lower VRAM. On standalone `VarlenVisionSRAAttention2D`, eager execution achieves **1.26x–1.53x** speedup over eager `SDPA` (**0.99x–1.53x** vs compiled `SDPA`) and **10–16%** VRAM savings. Across the full 3-stage `VarlenHierarchicalVisionEncoder`, computing `RoPE2D` tables once per stage and combining them with `torch.compile` over surrounding `LayerNorm`, `MLP`, and `PatchMerging` layers beats compiled `SDPA` on every tested resolution (**1.02x–1.07x**, **1.17x–1.20x** vs eager) with **~2%** lower peak VRAM — even before variable-resolution padding savings take effect.
 
 ---
 
@@ -309,8 +317,8 @@ python tests/test_correctness.py
 Reproduce the benchmark tables and plots:
 
 ```bash
-python tests/bench_training.py --batch-sizes 4 8 16 --max-lens 512 1024 2048 --distributions skewed uniform --save-plot assets/bench_1d_training.png
-python tests/bench_inference.py --batch-sizes 1 8 32 64 --max-lens 128 256 1024 2048 4096 --num-heads-q 32 --num-heads-kv 8 --distributions skewed uniform --gen-steps 32 --save-plot assets/bench_1d_inference.png
+python tests/bench_training.py --batch-sizes 4 8 16 --max-lens 512 1024 2048 --distributions fixed --save-plot assets/bench_1d_training.png
+python tests/bench_inference.py --batch-sizes 1 8 32 64 --max-lens 128 256 1024 2048 4096 --num-heads-q 32 --num-heads-kv 8 --distributions fixed --gen-steps 32 --save-plot assets/bench_1d_inference.png
 python tests/bench_vision.py --save-plot assets/bench_vision.png
 ```
 
