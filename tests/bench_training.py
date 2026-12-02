@@ -96,12 +96,13 @@ def _plot_panel_pair(
 
     m_varlen = [r["varlen_vram_mb"] for r in rows]
     m_batched = [r["batched_vram_mb"] for r in rows]
-    ax_mem.bar([i - width / 2 for i in x_idx], m_batched, width, label="SDPA (Padded)", color="#f4a261")
+    ax_mem.bar([i - width / 2 for i in x_idx], m_batched, width, label="SDPA (Batched)", color="#f4a261")
     ax_mem.bar([i + width / 2 for i in x_idx], m_varlen, width, label="Varlen Attention (Packed)", color="#264653")
     for i in x_idx:
-        save_pct = (1.0 - m_varlen[i] / max(m_batched[i], 1e-6)) * 100.0
+        delta_pct = (m_varlen[i] / max(m_batched[i], 1e-6) - 1.0) * 100.0
+        ann = f"{delta_pct:+.0f}%" if abs(delta_pct) >= 0.5 else "0%"
         ax_mem.annotate(
-            f"-{save_pct:.0f}%",
+            ann,
             xy=(i + width / 2, m_varlen[i]),
             xytext=(0, 4),
             textcoords="offset points",
@@ -156,6 +157,7 @@ def _benchmark_cross_training(
     num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
+    distribution: str,
     include_compile: bool,
     warmup: int,
     rep: int,
@@ -175,23 +177,19 @@ def _benchmark_cross_training(
 
     print("\n" + "=" * 95)
     print(" 1D CROSS-ATTENTION TRAINING BENCHMARK: VarlenCrossAttention1D (Eager) vs SDPACrossAttention1D")
-    print(f" Config: H_q={num_heads_q}, H_kv={num_heads_kv}, D={head_dim}, context_dim={embed_dim}")
+    print(f" Config: H_q={num_heads_q}, H_kv={num_heads_kv}, D={head_dim}, context_dim={embed_dim}, dist={distribution}")
     print("=" * 95)
 
     for b_sz, max_len_q, max_len_k in cross_configs:
-        min_q = max(16, max_len_q // 16)
-        min_k = max(16, max_len_k // 16)
-        seqlens_q, cu_q, act_q = generate_varlen_seqlens(b_sz, min_q, max_len_q, distribution="skewed", device=dev)
-        seqlens_k, cu_k, act_k = generate_varlen_seqlens(b_sz, min_k, max_len_k, distribution="skewed", device=dev)
+        min_q = max_len_q if distribution == "fixed" else max(16, max_len_q // 16)
+        min_k = max_len_k if distribution == "fixed" else max(16, max_len_k // 16)
+        seqlens_q, cu_q, act_q = generate_varlen_seqlens(b_sz, min_q, max_len_q, distribution=distribution, device=dev)
+        seqlens_k, cu_k, act_k = generate_varlen_seqlens(b_sz, min_k, max_len_k, distribution=distribution, device=dev)
         tot_q = int(cu_q[-1].item())
         tot_k = int(cu_k[-1].item())
-        pad_waste_pct = (
-            1.0 - float(tot_q * act_k + tot_k * act_q) / float(2 * b_sz * act_q * act_k)
-        ) * 100.0
         pad_q_pct = (1.0 - float(tot_q) / float(b_sz * act_q)) * 100.0
         pad_k_pct = (1.0 - float(tot_k) / float(b_sz * act_k)) * 100.0
         avg_pad_pct = 0.5 * (pad_q_pct + pad_k_pct)
-        del pad_waste_pct
 
         try:
             pos_q = torch.arange(act_q, device=dev, dtype=torch.int32).unsqueeze(0)
@@ -203,10 +201,13 @@ def _benchmark_cross_training(
             xkv_pad_raw = torch.randn((b_sz, act_k, embed_dim), device=dev, dtype=torch.float16) * valid_k
             go_pad = (torch.randn_like(xq_pad_raw) * 0.1) * valid_q
 
-            mask_dtype = torch.float16 if (act_k % 8 == 0) else None
-            attn_mask = build_sdpa_padding_mask(
-                seqlens_k, act_k, num_heads_q=num_heads_q, seqlen_q=act_q, dtype=mask_dtype
-            )
+            if avg_pad_pct <= 1e-6:
+                attn_mask = None
+            else:
+                mask_dtype = torch.float16 if (act_k % 8 == 0) else None
+                attn_mask = build_sdpa_padding_mask(
+                    seqlens_k, act_k, num_heads_q=num_heads_q, seqlen_q=act_q, dtype=mask_dtype
+                )
 
             xq_packed_cpu = pack_varlen_tensor(xq_pad_raw, cu_q).cpu()
             xkv_packed_cpu = pack_varlen_tensor(xkv_pad_raw, cu_k).cpu()
@@ -375,7 +376,7 @@ def _benchmark_cross_training(
 def run_training_benchmark(
     batch_sizes: Sequence[int] = (4, 8, 16),
     max_lens: Sequence[int] = (512, 1024, 2048),
-    distributions: Sequence[str] = ("skewed", "uniform"),
+    distributions: Sequence[str] = ("fixed",),
     cross_configs: Sequence[Tuple[int, int, int]] = ((4, 512, 1024), (8, 512, 1024), (8, 1024, 2048), (16, 512, 1024)),
     num_heads_q: int = 16,
     num_heads_kv: int = 4,
@@ -446,8 +447,12 @@ def run_training_benchmark(
                 x_padded_raw = torch.randn((b_sz, actual_max, embed_dim), device=dev, dtype=torch.float16) * valid_tok_mask
                 go_padded = (torch.randn_like(x_padded_raw) * 0.1) * valid_tok_mask
                 mask_dtype = torch.float16 if (actual_max % 8 == 0) else None
-                attn_mask = None if is_causal else build_sdpa_padding_mask(
-                    seqlens, actual_max, num_heads_q=num_heads_q, seqlen_q=actual_max, dtype=mask_dtype
+                attn_mask = (
+                    None
+                    if (is_causal or pad_waste_pct <= 1e-6)
+                    else build_sdpa_padding_mask(
+                        seqlens, actual_max, num_heads_q=num_heads_q, seqlen_q=actual_max, dtype=mask_dtype
+                    )
                 )
 
                 x_packed_cpu = pack_varlen_tensor(x_padded_raw, cu_seqlens).cpu()
@@ -670,12 +675,14 @@ def run_training_benchmark(
         del mod_varlen, mod_batched, mod_batched_comp
         gc.collect()
         torch.cuda.empty_cache()
+        cross_dist = distributions[0] if distributions else "fixed"
         cross_results = _benchmark_cross_training(
             cross_configs=cross_configs,
             embed_dim=embed_dim,
             num_heads_q=num_heads_q,
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
+            distribution=cross_dist,
             include_compile=include_compile,
             warmup=warmup,
             rep=rep,
@@ -692,7 +699,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="1D Training benchmark for Varlen Attention vs SDPA.")
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[4, 8, 16])
     parser.add_argument("--max-lens", type=int, nargs="+", default=[512, 1024, 2048])
-    parser.add_argument("--distributions", nargs="+", default=["skewed", "uniform"])
+    parser.add_argument("--distributions", nargs="+", default=["fixed"])
     parser.add_argument("--num-heads-q", type=int, default=16)
     parser.add_argument("--num-heads-kv", type=int, default=4)
     parser.add_argument("--no-causal", action="store_true")

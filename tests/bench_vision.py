@@ -93,8 +93,8 @@ def _plot_vision_subplot(
         if higher_ratio_is_better:
             ann = f"{b_vals[i] / max(v_vals[i], 1e-6):.2f}x"
         else:
-            save_pct = (1.0 - v_vals[i] / max(b_vals[i], 1e-6)) * 100.0
-            ann = f"-{save_pct:.0f}%"
+            delta_pct = (v_vals[i] / max(b_vals[i], 1e-6) - 1.0) * 100.0
+            ann = f"{delta_pct:+.0f}%" if abs(delta_pct) >= 0.5 else "0%"
         ax.annotate(
             ann,
             xy=(i + width / 2, v_vals[i]),
@@ -166,7 +166,7 @@ def _save_vision_plot(
         title="Hierarchical Vision Encoder Peak VRAM (Lower is Better)",
         ylabel="Peak Memory (MB)",
         higher_ratio_is_better=False,
-        comp_label="SDPA (Padded)",
+        comp_label="SDPA (Batched)",
         varlen_label="Varlen Vision (Packed)",
     )
 
@@ -191,14 +191,15 @@ def _benchmark_self2d(
     mod_sdpa_comp = _compile_or_warn(mod_sdpa, "SDPAVisionSelfAttention2D", dynamic=True) if include_compile else None
 
     scenarios = [
-        ("Mix 128-384 (B=16)", [(128, 128)] * 12 + [(256, 256)] * 2 + [(384, 384)] * 2),
-        ("Mix 128-512 (B=16)", [(128, 128)] * 12 + [(256, 384)] * 2 + [(512, 512)] * 2),
-        ("Mix Rect (B=12)", [(128, 256)] * 4 + [(256, 128)] * 4 + [(192, 384)] * 2 + [(512, 384), (384, 512)]),
-        ("Unif 384 (B=8)", [(384, 384)] * 8),
-        ("Unif 512 (B=8)", [(512, 512)] * 8),
+        ("128x128 (B=16)", [(128, 128)] * 16),
+        ("256x256 (B=16)", [(256, 256)] * 16),
+        ("256x384 (B=12)", [(256, 384)] * 12),
+        ("384x384 (B=8)", [(384, 384)] * 8),
+        ("512x512 (B=8)", [(512, 512)] * 8),
+        ("768x768 (B=4)", [(768, 768)] * 4),
     ]
     if quick:
-        scenarios = [scenarios[1], scenarios[2], scenarios[3]]
+        scenarios = [scenarios[1], scenarios[3], scenarios[4]]
 
     results: List[Dict[str, Any]] = []
     rows: List[List[str]] = []
@@ -390,14 +391,15 @@ def _benchmark_sra2d(
     rope2 = RoPE2D(head_dim=64, device=dev)
 
     scenarios = [
-        ("SR4 Mix 64-256 (B=12)", 4, [(64, 64)] * 9 + [(128, 128)] * 2 + [(256, 256)]),
-        ("SR4 Mix 64-384 (B=8)", 4, [(64, 64)] * 6 + [(192, 192), (384, 384)]),
-        ("SR4 Unif 256 (B=8)", 4, [(256, 256)] * 8),
-        ("SR2 Mix 64-256 (B=12)", 2, [(64, 64)] * 9 + [(128, 128)] * 2 + [(256, 256)]),
-        ("SR2 Unif 256 (B=8)", 2, [(256, 256)] * 8),
+        ("SR4 128x128 (B=16)", 4, [(128, 128)] * 16),
+        ("SR4 192x256 (B=12)", 4, [(192, 256)] * 12),
+        ("SR4 256x256 (B=8)", 4, [(256, 256)] * 8),
+        ("SR4 384x384 (B=4)", 4, [(384, 384)] * 4),
+        ("SR2 128x128 (B=16)", 2, [(128, 128)] * 16),
+        ("SR2 256x256 (B=8)", 2, [(256, 256)] * 8),
     ]
     if quick:
-        scenarios = [scenarios[0], scenarios[1], scenarios[3]]
+        scenarios = [scenarios[0], scenarios[2], scenarios[5]]
 
     results: List[Dict[str, Any]] = []
     rows: List[List[str]] = []
@@ -613,13 +615,13 @@ def _benchmark_encoder(
     )
 
     scenarios = [
-        ("Mix MultiRes (B=16)", [(64, 64)] * 12 + [(128, 128)] * 2 + [(256, 256)] * 2),
-        ("Mix HighRes (B=8)", [(64, 64)] * 5 + [(192, 192)] * 2 + [(384, 384)]),
-        ("Mix Rect (B=12)", [(64, 128)] * 4 + [(128, 64)] * 4 + [(128, 256)] * 2 + [(256, 320)] * 2),
-        ("Unif 256 (B=8)", [(256, 256)] * 8),
+        ("128x128 (B=16)", [(128, 128)] * 16),
+        ("192x256 (B=12)", [(192, 256)] * 12),
+        ("256x256 (B=8)", [(256, 256)] * 8),
+        ("384x384 (B=4)", [(384, 384)] * 4),
     ]
     if quick:
-        scenarios = [scenarios[0], scenarios[1], scenarios[3]]
+        scenarios = [scenarios[0], scenarios[2], scenarios[3]]
 
     results: List[Dict[str, Any]] = []
     rows: List[List[str]] = []
@@ -633,6 +635,7 @@ def _benchmark_encoder(
         batch, patches_pad_raw, coords_pad, seqlens, pad_waste_pct = _prepare_vision_scenario(
             res_list, patch_size=4, block_align=8, device=dev
         )
+        sdpa_seqlens = None if pad_waste_pct <= 1e-6 else seqlens
         b_sz = len(res_list)
         max_len = batch.max_seqlen
         cu_out = torch.div(batch.cu_seqlens, ds_factor_sq, rounding_mode="floor").to(dtype=torch.int32)
@@ -656,13 +659,13 @@ def _benchmark_encoder(
             if mod_sdpa_comp is not None:
                 def _c_fwd():
                     with torch.no_grad():
-                        x_o, _, _ = mod_sdpa_comp(patches_pad, seqlens, coords_pad)
+                        x_o, _, _ = mod_sdpa_comp(patches_pad, sdpa_seqlens, coords_pad)
                         return x_o
 
                 def _c_fwdbwd():
                     mod_sdpa.zero_grad(set_to_none=True)
                     patches_pad.grad = None
-                    x_o, _, _ = mod_sdpa_comp(patches_pad, seqlens, coords_pad)
+                    x_o, _, _ = mod_sdpa_comp(patches_pad, sdpa_seqlens, coords_pad)
                     x_o.backward(go_pad)
                     return x_o
 
@@ -677,13 +680,13 @@ def _benchmark_encoder(
 
             def _e_fwd():
                 with torch.no_grad():
-                    x_o, _, _ = mod_sdpa(patches_pad, seqlens, coords_pad)
+                    x_o, _, _ = mod_sdpa(patches_pad, sdpa_seqlens, coords_pad)
                     return x_o
 
             def _e_fwdbwd():
                 mod_sdpa.zero_grad(set_to_none=True)
                 patches_pad.grad = None
-                x_o, _, _ = mod_sdpa(patches_pad, seqlens, coords_pad)
+                x_o, _, _ = mod_sdpa(patches_pad, sdpa_seqlens, coords_pad)
                 x_o.backward(go_pad)
                 return x_o
 

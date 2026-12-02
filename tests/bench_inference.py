@@ -219,12 +219,13 @@ def _save_inference_plot(
 
         b_vram = [r["batched_vram_mb"] for r in e2e_results]
         v_vram = [r["varlen_vram_mb"] for r in e2e_results]
-        ax4.bar([i - w2 / 2 for i in e_idx], b_vram, w2, label="Baseline (Batched Padded)", color="#f4a261")
+        ax4.bar([i - w2 / 2 for i in e_idx], b_vram, w2, label="Baseline (Batched SDPA)", color="#f4a261")
         ax4.bar([i + w2 / 2 for i in e_idx], v_vram, w2, label="Varlen Paged Eager (Ours)", color="#264653")
         for i in e_idx:
-            save_pct = (1.0 - v_vram[i] / max(b_vram[i], 1e-6)) * 100.0
+            delta_pct = (v_vram[i] / max(b_vram[i], 1e-6) - 1.0) * 100.0
+            ann = f"{delta_pct:+.0f}%" if abs(delta_pct) >= 0.5 else "0%"
             ax4.annotate(
-                f"-{save_pct:.0f}%",
+                ann,
                 xy=(i + w2 / 2, v_vram[i]),
                 xytext=(0, 3),
                 textcoords="offset points",
@@ -248,8 +249,9 @@ def _save_inference_plot(
 def run_inference_benchmark(
     decode_batch_sizes: Sequence[int] = (1, 8, 32, 64),
     decode_max_lens: Sequence[int] = (128, 256, 1024, 2048, 4096),
-    decode_distributions: Sequence[str] = ("skewed", "uniform"),
+    decode_distributions: Sequence[str] = ("fixed",),
     e2e_configs: Optional[Sequence[Tuple[int, int]]] = None,
+    e2e_distribution: str = "fixed",
     num_heads_q: int = 32,
     num_heads_kv: int = 8,
     head_dim: int = 64,
@@ -294,7 +296,7 @@ def run_inference_benchmark(
     print("\n" + "=" * 95)
     print(" PART A: Microbenchmark Paged Decode Attention L_q=1 (Cold L2 - Speed & Bandwidth)")
     print(f" Config: H_q={num_heads_q}, H_kv={num_heads_kv}, D={head_dim}, rope={use_rope}, clear_l2={clear_l2}")
-    print(" Baseline Speed: Batched SDPA (SDPBackend.EFFICIENT_ATTENTION) + torch.compile(dynamic=False)")
+    print(" Baseline Speed: Batched SDPA (SDPBackend.EFFICIENT_ATTENTION) + torch.compile(dynamic=True)")
     print(" Custom Kernel:  Varlen Paged Flash Decoding (Pure Eager, PAGE_SIZE=16)")
     print("=" * 95)
 
@@ -312,7 +314,7 @@ def run_inference_benchmark(
         def _c_batched_dec(q_b, k_exp, v_exp, pad_m, sc_val):
             return F.scaled_dot_product_attention(q_b, k_exp, v_exp, attn_mask=pad_m, scale=sc_val)
 
-        compiled_batched_dec = _compile_or_warn(_c_batched_dec, "batched_sdpa_decode", dynamic=False)
+        compiled_batched_dec = _compile_or_warn(_c_batched_dec, "batched_sdpa_decode", dynamic=True)
 
     decode_results: List[Dict[str, Any]] = []
     decode_rows: List[List[str]] = []
@@ -320,25 +322,30 @@ def run_inference_benchmark(
     for dist in decode_distributions:
         for B in decode_batch_sizes:
             for max_len in decode_max_lens:
-                min_len = max(16, max_len // 16)
+                min_len = max_len if dist == "fixed" else max(16, max_len // 16)
                 seqlens, cu_seqlens, actual_max = generate_varlen_seqlens(
                     B, min_len, max_len, distribution=dist, device=dev
                 )
                 total_lk = int(cu_seqlens[-1].item())
+                pad_waste_pct = (1.0 - float(total_lk) / float(B * actual_max)) * 100.0
 
                 try:
-                    # 1. Batched SDPA Decode Baseline
-                    pad_mask, aligned_max = build_additive_padding_mask(
-                        cu_seqlens,
-                        actual_max,
-                        num_heads_q=num_heads_q,
-                        seqlen_q=1,
-                        dtype=torch.float16,
-                        align_to=8,
-                    )
+                    # 1. Batched SDPA Decode Baseline (mask-free when zero padding)
+                    if pad_waste_pct <= 1e-6:
+                        pad_mask = None
+                        sdpa_k_len = actual_max
+                    else:
+                        pad_mask, sdpa_k_len = build_additive_padding_mask(
+                            cu_seqlens,
+                            actual_max,
+                            num_heads_q=num_heads_q,
+                            seqlen_q=1,
+                            dtype=torch.float16,
+                            align_to=8,
+                        )
                     q_batched = torch.randn((B, num_heads_q, 1, head_dim), device=dev, dtype=torch.float16)
-                    k_batched = torch.randn((B, num_heads_kv, aligned_max, head_dim), device=dev, dtype=torch.float16)
-                    v_batched = torch.randn((B, num_heads_kv, aligned_max, head_dim), device=dev, dtype=torch.float16)
+                    k_batched = torch.randn((B, num_heads_kv, sdpa_k_len, head_dim), device=dev, dtype=torch.float16)
+                    v_batched = torch.randn((B, num_heads_kv, sdpa_k_len, head_dim), device=dev, dtype=torch.float16)
                     q_batched_roped = rope.apply(q_batched, offset=actual_max - 1) if rope is not None else q_batched
                     k_batched_exp = _repeat_kv_batched(k_batched, rep_gqa)
                     v_batched_exp = _repeat_kv_batched(v_batched, rep_gqa)
@@ -569,39 +576,45 @@ def run_inference_benchmark(
     e2e_rows: List[List[str]] = []
 
     for B, max_len in e2e_configs:
-        min_len = max(16, max_len // 16)
+        min_len = max_len if e2e_distribution == "fixed" else max(16, max_len // 16)
         seqlens, cu_seqlens, actual_max = generate_varlen_seqlens(
-            B, min_len, max_len, distribution="skewed", device=dev
+            B, min_len, max_len, distribution=e2e_distribution, device=dev
         )
         total_tokens = int(cu_seqlens[-1].item())
         pad_waste_pct = (1.0 - float(total_tokens) / float(B * actual_max)) * 100.0
 
         try:
             x_prefill_b = torch.randn((B, actual_max, embed_dim), device=dev, dtype=torch.float16)
-            pos_prefill = torch.arange(actual_max, device=dev, dtype=torch.int32).unsqueeze(0)
-            valid_prefill_tok = pos_prefill < seqlens.unsqueeze(1)
-            x_prefill_b = x_prefill_b * valid_prefill_tok.unsqueeze(-1).to(dtype=torch.float16)
+            if pad_waste_pct > 1e-6:
+                pos_prefill = torch.arange(actual_max, device=dev, dtype=torch.int32).unsqueeze(0)
+                valid_prefill_tok = pos_prefill < seqlens.unsqueeze(1)
+                x_prefill_b = x_prefill_b * valid_prefill_tok.unsqueeze(-1).to(dtype=torch.float16)
+                del pos_prefill, valid_prefill_tok
 
             x_step_b = torch.randn((B, 1, embed_dim), device=dev, dtype=torch.float16)
             x_prefill_p_cpu = pack_varlen_tensor(x_prefill_b, cu_seqlens).cpu()
             x_step_p_cpu = x_step_b.squeeze(1).contiguous().cpu()
 
-            total_kv_cap = actual_max + gen_steps
-            total_kv_cap_aligned = align_up(total_kv_cap, 8)
-            pos_dec = torch.arange(total_kv_cap_aligned, device=dev, dtype=torch.int32).unsqueeze(0)
-            valid_dec = (pos_dec < seqlens.unsqueeze(1)) | (pos_dec >= actual_max)
-            base_dec_mask = torch.zeros((B, total_kv_cap_aligned), device=dev, dtype=torch.float16)
-            base_dec_mask.masked_fill_(~valid_dec, float("-inf"))
-            full_dec_mask = torch.as_strided(
-                base_dec_mask,
-                size=(B, num_heads_q, 1, total_kv_cap_aligned),
-                stride=(total_kv_cap_aligned, 0, 0, 1),
-            )
-            step_masks = [full_dec_mask[:, :, :, : actual_max + step + 1] for step in range(gen_steps)]
+            if pad_waste_pct <= 1e-6:
+                full_dec_mask = None
+                step_masks = [None] * gen_steps
+            else:
+                total_kv_cap = actual_max + gen_steps
+                total_kv_cap_aligned = align_up(total_kv_cap, 8)
+                pos_dec = torch.arange(total_kv_cap_aligned, device=dev, dtype=torch.int32).unsqueeze(0)
+                valid_dec = (pos_dec < seqlens.unsqueeze(1)) | (pos_dec >= actual_max)
+                base_dec_mask = torch.zeros((B, total_kv_cap_aligned), device=dev, dtype=torch.float16)
+                base_dec_mask.masked_fill_(~valid_dec, float("-inf"))
+                full_dec_mask = torch.as_strided(
+                    base_dec_mask,
+                    size=(B, num_heads_q, 1, total_kv_cap_aligned),
+                    stride=(total_kv_cap_aligned, 0, 0, 1),
+                )
+                step_masks = [full_dec_mask[:, :, :, : actual_max + step + 1] for step in range(gen_steps)]
+                del pos_dec, valid_dec
             offset_tensors = [
                 torch.tensor(actual_max + step, device=dev, dtype=torch.int64) for step in range(gen_steps)
             ]
-            del pos_prefill, valid_prefill_tok, pos_dec, valid_dec
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -802,7 +815,8 @@ def run_inference_benchmark(
         ttft_spd = ref_b_ttft / max(v_eager_ttft_ms, 1e-6)
         tpot_spd = ref_b_tpot / max(v_eager_tpot_ms, 1e-6)
         e2e_spd = ref_b_e2e / max(v_eager_e2e_ms, 1e-6)
-        vram_save_pct = (1.0 - v_vram_mb / max(b_vram_mb, 1e-6)) * 100.0
+        vram_delta_pct = (v_vram_mb / max(b_vram_mb, 1e-6) - 1.0) * 100.0
+        vram_delta_str = f"{vram_delta_pct:+.0f}%" if abs(vram_delta_pct) >= 0.5 else "0%"
 
         e2e_results.append(
             {
@@ -834,7 +848,7 @@ def run_inference_benchmark(
                 f"{v_eager_tpot_ms:.3f} ({tpot_spd:.2f}x)",
                 f"{ref_b_e2e:.2f}",
                 f"{v_eager_e2e_ms:.2f} ({e2e_spd:.2f}x)",
-                f"{v_vram_mb:.1f} / {b_vram_mb:.1f} (-{vram_save_pct:.0f}%)",
+                f"{v_vram_mb:.1f} / {b_vram_mb:.1f} ({vram_delta_str})",
             ]
         )
 
@@ -863,7 +877,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Inference benchmark for VarlenCausalDecoderAttention1D vs SDPA.")
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 8, 32, 64])
     parser.add_argument("--max-lens", type=int, nargs="+", default=[128, 256, 1024, 2048, 4096])
-    parser.add_argument("--distributions", nargs="+", default=["skewed", "uniform"])
+    parser.add_argument("--distributions", nargs="+", default=["fixed"])
+    parser.add_argument("--e2e-distribution", type=str, default=None)
     parser.add_argument("--e2e-batch-sizes", type=int, nargs="+", default=None)
     parser.add_argument("--e2e-max-lens", type=int, nargs="+", default=None)
     parser.add_argument("--e2e-quick", action="store_true", help="Run a quick 5-config E2E subset for Part B E2E.")
@@ -885,11 +900,14 @@ def main() -> None:
             (b, l) for b in args.e2e_batch_sizes for l in args.e2e_max_lens
         ]
 
+    e2e_dist = args.e2e_distribution if args.e2e_distribution is not None else (args.distributions[0] if args.distributions else "fixed")
+
     run_inference_benchmark(
         decode_batch_sizes=args.batch_sizes,
         decode_max_lens=args.max_lens,
         decode_distributions=args.distributions,
         e2e_configs=custom_e2e_configs,
+        e2e_distribution=e2e_dist,
         num_heads_q=args.num_heads_q,
         num_heads_kv=args.num_heads_kv,
         gen_steps=args.gen_steps,

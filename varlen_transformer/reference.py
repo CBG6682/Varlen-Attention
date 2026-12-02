@@ -1227,11 +1227,16 @@ class SDPAHierarchicalVisionEncoder(nn.Module):
     def forward(
         self,
         patches_pad: torch.Tensor,
-        seqlens: torch.Tensor,
+        seqlens: Optional[torch.Tensor],
         coords_pad: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size = patches_pad.shape[0]
-        cur_seqlens = seqlens
+        cur_seqlens = (
+            torch.full((batch_size,), patches_pad.shape[1], device=patches_pad.device, dtype=torch.int32)
+            if seqlens is None
+            else seqlens
+        )
+        has_mask = seqlens is not None
         cur_coords = coords_pad
         x = self.patch_embed(patches_pad)
 
@@ -1247,16 +1252,22 @@ class SDPAHierarchicalVisionEncoder(nn.Module):
                 coords_k = cur_coords.reshape(batch_size, seq_len_k, group_size, 2).mean(dim=2)
                 cos_k, sin_k = self.rope_2d(coords_k, dtype=x.dtype)
                 seqlens_k = torch.div(cur_seqlens, group_size, rounding_mode="floor")
-                mask_dtype = x.dtype if (type(seq_len_k) is int and seq_len_k % 8 == 0) else None
-                mask_s = build_sdpa_padding_mask(
-                    seqlens_k, seq_len_k, num_heads_q=self.stage_num_heads_q[s], seqlen_q=seq_len_q, dtype=mask_dtype
-                )
+                if has_mask:
+                    mask_dtype = x.dtype if (type(seq_len_k) is int and seq_len_k % 8 == 0) else None
+                    mask_s = build_sdpa_padding_mask(
+                        seqlens_k, seq_len_k, num_heads_q=self.stage_num_heads_q[s], seqlen_q=seq_len_q, dtype=mask_dtype
+                    )
+                else:
+                    mask_s = None
             else:
                 cos_k, sin_k = None, None
-                mask_dtype = x.dtype if (type(seq_len_q) is int and seq_len_q % 8 == 0) else None
-                mask_s = build_sdpa_padding_mask(
-                    cur_seqlens, seq_len_q, num_heads_q=self.stage_num_heads_q[s], seqlen_q=seq_len_q, dtype=mask_dtype
-                )
+                if has_mask:
+                    mask_dtype = x.dtype if (type(seq_len_q) is int and seq_len_q % 8 == 0) else None
+                    mask_s = build_sdpa_padding_mask(
+                        cur_seqlens, seq_len_q, num_heads_q=self.stage_num_heads_q[s], seqlen_q=seq_len_q, dtype=mask_dtype
+                    )
+                else:
+                    mask_s = None
 
             for block in stage:
                 x = block(x, cos_q, sin_q, cos_k, sin_k, attn_mask=mask_s)
