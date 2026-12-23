@@ -1,14 +1,14 @@
 <h1 align="center">
-  <img src="docs/images/title.svg" alt="Varlen-Attention" width="720">
+  <img src="Assets/title.svg" alt="Varlen-Attention" width="720">
 </h1>
 
-<p align="center"><em>Zero-padding 1D sequence and 2D Z-order hierarchical vision FlashAttention with fused RoPE1D/RoPE2D and Paged KV Cache for NVIDIA Turing (SM75).</em></p>
+<p align="center"><em>Zero-padding 1D sequence and 2D Z-order vision FlashAttention benchmarks on NVIDIA Turing (SM75).</em></p>
 
 <p align="center">
   <img src="https://img.shields.io/github/license/CBG6682/Varlen-Attention?style=flat&logo=opensourceinitiative&logoColor=white&labelColor=454545&color=E91E63" alt="license">
   <img src="https://img.shields.io/github/last-commit/CBG6682/Varlen-Attention?style=flat&logo=git&logoColor=white&labelColor=454545&color=E91E63" alt="last commit">
-  <img src="https://img.shields.io/github/languages/top/CBG6682/Varlen-Attention?style=flat&logo=nvidia&logoColor=white&labelColor=454545&color=E91E63" alt="top language">
-  <img src="https://img.shields.io/github/languages/count/CBG6682/Varlen-Attention?style=flat&logo=github&logoColor=white&labelColor=454545&color=E91E63" alt="languages">
+  <img src="https://img.shields.io/github/languages/top/CBG6682/Varlen-Attention?style=flat&logoColor=white&labelColor=454545&color=E91E63" alt="top language">
+  <img src="https://img.shields.io/github/languages/count/CBG6682/Varlen-Attention?style=flat&logoColor=white&labelColor=454545&color=E91E63" alt="languages">
 </p>
 
 <p align="center"><em>Built with the tools and technologies:</em></p>
@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/CUDA-76B900.svg?style=flat&logo=nvidia&logoColor=white" alt="CUDA">
   <img src="https://img.shields.io/badge/PyTorch-EE4C2C.svg?style=flat&logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/Python-3776AB.svg?style=flat&logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/C%2B%2B20-00599C.svg?style=flat&logo=cplusplus&logoColor=white" alt="C++20">
+  <img src="https://img.shields.io/badge/C%2B%2B-00599C.svg?style=flat&logo=cplusplus&logoColor=white" alt="C++">
 </p>
 
 <div align="center">
@@ -33,10 +33,8 @@
 
 - [Overview](#overview)
 - [Benchmarks](#benchmarks)
-- [Getting started](#getting-started)
-- [Usage](#usage)
-- [Demo and verification](#demo-and-verification)
-- [Project structure](#project-structure)
+- [Performance analysis and limitations](#performance-analysis-and-limitations)
+- [Installation and quick start](#installation-and-quick-start)
 - [License](#license)
 
 </details>
@@ -45,23 +43,23 @@
 
 ## Overview
 
-**Varlen Attention** (`varlen_transformer`) provides variable-length FlashAttention without padding waste across both 1D sequences and 2D multi-resolution vision batches on NVIDIA Turing (`SM75`). Every task is exposed as a standalone bias-free module (`head_dim = 64`) with separated `RoPE1D` and `RoPE2D`, native PyTorch autograd, `torch.compile` compatibility, and exact weight-matched `Ref*` and `SDPA*` baselines.
+**Varlen-Attention** (`varlen_transformer`) provides variable-length FlashAttention modules for 1D sequences and 2D multi-resolution vision batches on NVIDIA Turing (`SM75`). This README reports verified latency, throughput, effective bandwidth, and peak VRAM measurements against weight-matched `SDPA*` baselines.
 
-- 🎯 **Zero-padding 1D & 2D execution:** Operates directly on packed `(Total_L, H, 64)` sequences and Z-order image patch streams `(Total_patch, P*P*C)` instead of padded rectangular batches.
-- 🧩 **Separated single-purpose modules:** Dedicated classes for 1D self-attention (`VarlenSelfAttention1D`), 1D cross-attention (`VarlenCrossAttention1D`), autoregressive causal decoding (`VarlenCausalDecoderAttention1D` with Paged `VarlenKVCache`), 2D self/SRA attention (`VarlenVisionSelfAttention2D`, `VarlenVisionSRAAttention2D`), and multi-stage vision backbones (`VarlenHierarchicalVisionEncoder`).
-- ⚡ **Pure eager speed with `torch.compile` support:** Runs out of the box in eager mode while remaining compatible with `torch.compile(fullgraph=True)`.
+- **Target hardware and precision:** NVIDIA Tesla T4 (`15 GB`, `SM75`), `FP16`, `head_dim = 64`, `bias = False`.
+- **Benchmarked workloads:** 1D causal Self-Attention and Cross-Attention training, 1D cold-L2 paged decode and end-to-end generation (`TTFT` + 32-step `TPOT`), 2D Self-Attention, 2D Spatial-Reduction Attention (`SRA`), and a 3-stage Hierarchical Vision Encoder.
+- **Baseline protocol:** All comparisons run at `0.0%` padding (`attn_mask = None` on `SDPA*`) against both eager `SDPA` and `torch.compile(backend="inductor")` `SDPA` (`SDPBackend.EFFICIENT_ATTENTION`).
 
 ---
 
 ## Benchmarks
 
 > [!NOTE]
-> **Environment:** Measured on **NVIDIA Tesla T4 (15 GB, `SM75`)** with **PyTorch `2.14.1+cu130`**, **CUDA `13.0`**, Driver `580.82.07`, FP16 precision, `head_dim = 64`, `bias = False`.
-> **Test Condition & Baseline:** All benchmarks below run with **`0.0%` padding** (equal sequence lengths / image resolutions per batch) so comparisons isolate raw kernel, projection, and positional-encoding speed without padding-waste inflation (`attn_mask = None` on `SDPA*`). Weight-matched `SDPA*` baselines run compiled with `torch.compile(backend="inductor")` (`SDPBackend.EFFICIENT_ATTENTION` verified); `Varlen*` runs in pure Eager mode unless noted otherwise (`Var+Comp` on 2D SRA and 3-Stage Vision Encoder).
+> **Environment:** NVIDIA Tesla T4 (`15 GB`, `SM75`), PyTorch `2.14.1+cu130`, CUDA `13.0`, Driver `580.82.07`, `FP16`, `head_dim = 64`, `bias = False`.
+> **Baseline:** `SDPA*` baselines run weight-matched with `0.0%` padding (equal lengths or resolutions per batch) in both eager and compiled (`torch.compile(backend="inductor")`) modes; `Varlen*` runs in pure eager mode unless noted (`Var+Comp` on 2D `SRA` and the 3-stage encoder). All numbers match the executed notebook [benchmark/demo.ipynb](benchmark/demo.ipynb).
 
-### 1D Self-Attention and Cross-Attention training (`bench_training.py`)
+### 1D self-attention and cross-attention training
 
-**Self-Attention 1D (`Fwd+Bwd`, `H_q = 16, H_kv = 4, D = 64, causal = True, RoPE1D`)**
+**Self-Attention 1D (`Fwd+Bwd`, `H_q = 16`, `H_kv = 4`, `D = 64`, `causal = True`, `RoPE1D`)**
 
 | Dist | `B` | `MaxLen` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -75,9 +73,9 @@
 | fixed | 16 | 1024 | 0.0% | 27.237 | **26.688** | 1.02x | 33.596 | 1.26x | 4.51 | **351.8** / 445.9 (-21%) |
 | fixed | 16 | 2048 | 0.0% | 81.138 | **80.801** | 1.00x | 94.320 | 1.17x | 5.96 | **673.8** / 863.9 (**-22%**) |
 
-*(Forward-only Self-Attention delivers **1.09x–2.83x** speedup over compiled SDPA, **1.43x–2.22x** over eager SDPA, and up to **8.01 TFLOP/s** at `B = 4, MaxLen = 2048`.)*
+Forward-only 1D Self-Attention reaches **1.09x–2.83x** speedup over compiled `SDPA`, **1.43x–2.22x** over eager `SDPA`, and up to **8.01 TFLOP/s** at `B = 4, MaxLen = 2048`.
 
-**Cross-Attention 1D (`Fwd+Bwd`, `H_q = 16, H_kv = 4, D = 64, context_dim = 1024`)**
+**Cross-Attention 1D (`Fwd+Bwd`, `H_q = 16`, `H_kv = 4`, `D = 64`, `context_dim = 1024`)**
 
 | `B` | `MaxLq` / `Lk` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -87,16 +85,14 @@
 | 16 | 512 / 1024 | 0.0% | 20.218 | **19.502** | 1.04x | 21.869 | 1.12x | 6.17 | **433.3** / 524.8 (**-17%**) |
 
 <p align="center">
-  <img src="assets/bench_1d_training.png" alt="1D Self-Attention and Cross-Attention training latency and peak VRAM comparison on Tesla T4" width="90%">
+  <img src="Assets/bench_1d_training.png" alt="1D Self-Attention and Cross-Attention training latency and peak VRAM comparison on Tesla T4" width="85%">
 </p>
 
-**Result analysis:** Even with `0.0%` padding (zero wasted tokens on the baseline), pure eager `Varlen` modules outperform `torch.compile` + `SDPA` across every tested 1D Self-Attention and Cross-Attention configuration (**1.00x–1.57x** Fwd+Bwd and **1.09x–2.83x** Fwd-only for Self-Attention; **1.04x–1.22x** reaching **9.00 TFLOP/s** for Cross-Attention) while reducing peak VRAM by **12–22%** and **6–17%**, respectively. Fusing `RoPE1D` and eliminating intermediate reshaped/expanded `QKV` activations avoids redundant global memory traffic compared to standard PyTorch projections.
+- **1D training summary:** Eager `Varlen` outperforms compiled `SDPA` across all tested `Fwd+Bwd` shapes (**1.00x–1.57x** Self-Attention, **1.04x–1.22x** Cross-Attention) with **12–22%** and **6–17%** lower peak VRAM, respectively.
 
----
+### 1D inference: paged decode and end-to-end generation
 
-### 1D Inference — Paged Decode and End-to-End Generation (`bench_inference.py`)
-
-**Cold-L2 Paged Decode Attention (`L_q = 1`, `H_q = 32, H_kv = 8, D = 64, RoPE1D`, `Pad = 0.0%`)**
+**Cold-L2 Paged Decode Attention (`L_q = 1`, `H_q = 32`, `H_kv = 8`, `D = 64`, `RoPE1D`, `Pad = 0.0%`)**
 
 | Dist | `B` | `MaxK` | `TotalLk` | `SDPA+Comp` (ms) ↓ | `Paged Eager` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | BW (GB/s) ↑ | Throughput (tok/s) ↑ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -115,7 +111,7 @@
 | fixed | 64 | 2048 | 131072 | 7.002 | **3.715** | 1.88x | 6.986 | 1.88x | 72.4 | 17,226 |
 | fixed | 64 | 4096 | 262144 | 14.103 | **8.923** | 1.58x | 14.318 | 1.60x | 60.2 | 7,172 |
 
-**End-to-End Prefill (`TTFT`) + 32-Step Generation (`TPOT`) + Peak VRAM (`H_q = 32, H_kv = 8, embed_dim = 2048`)**
+**End-to-End Prefill (`TTFT`) + 32-Step Generation (`TPOT`) + Peak VRAM (`H_q = 32`, `H_kv = 8`, `embed_dim = 2048`)**
 
 | `B` | `MaxL` | Pad (%) | Base TTFT (ms) ↓ | Ours TTFT (ms) ↓ | Base TPOT (ms) ↓ | Ours TPOT (ms) ↓ | Base E2E (ms) ↓ | Ours E2E (ms) ↓ | E2E VRAM (`Ours` / `Base`, MB) ↓ |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -132,16 +128,14 @@
 | 96 | 256 | 0.0% | 31.89 | **29.65** (1.08x) | 3.623 | **0.895** (4.05x) | 148.72 | **58.56** (2.54x) | **543.6** / 699.6 (-22%) |
 
 <p align="center">
-  <img src="assets/bench_1d_inference.png" alt="Inference paged decode latency, E2E TTFT/TPOT, and peak VRAM comparison on Tesla T4" width="90%">
+  <img src="Assets/bench_1d_inference.png" alt="Inference paged decode latency, E2E TTFT/TPOT, and peak VRAM comparison on Tesla T4" width="85%">
 </p>
 
-**Result analysis:** At `0.0%` padding, `L_q = 1` paged decoding runs **1.58x–13.48x** faster than compiled batched `SDPA` (reaching **193.8 GB/s** effective bandwidth and **518,135 tok/s**) because it reads paged KV blocks directly with fused `RoPE1D` and avoids per-step KV concatenation and GQA head expansion. Across full prefill + 32-step generation, TPOT accelerates **2.55x–4.41x** and total E2E latency drops **1.95x–2.63x** with **9–24%** lower peak VRAM across all batch sizes and sequence lengths.
+- **1D inference summary:** Cold-L2 `L_q = 1` paged decode runs **1.58x–13.48x** faster than compiled `SDPA`, peaking at **193.8 GB/s** effective bandwidth and **518,135 tok/s**. End-to-end generation accelerates `TPOT` by **2.55x–4.41x** and total latency by **1.95x–2.63x** with **9–24%** lower peak VRAM.
 
----
+### 2D vision attention and hierarchical encoder
 
-### 2D Vision Attention and Hierarchical Encoder (`bench_vision.py`)
-
-**`VarlenVisionSelfAttention2D` (`Fwd+Bwd`, `d_model = 512, H_q = 8, H_kv = 2, patch_size = 16`)**
+**`VarlenVisionSelfAttention2D` (`Fwd+Bwd`, `d_model = 512`, `H_q = 8`, `H_kv = 2`, `patch_size = 16`)**
 
 | Scenario | Tokens | Pad (%) | `SDPA+Comp` (ms) ↓ | `Varlen` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -152,7 +146,7 @@
 | `512x512 (B=8)` | 8192 | 0.0% | 8.739 | **7.631** | 1.15x | 10.451 | 1.37x | 7.88 | **102.6** / 126.1 (**-19%**) |
 | `768x768 (B=4)` | 9216 | 0.0% | 18.343 | **16.128** | 1.14x | 20.197 | 1.25x | **9.44** | **114.8** / 140.3 (-18%) |
 
-**`VarlenVisionSRAAttention2D` (`Fwd+Bwd`, `d_model = 256, H_q = 4, H_kv = 2, patch_size = 4`)**
+**`VarlenVisionSRAAttention2D` (`Fwd+Bwd`, `d_model = 256`, `H_q = 4`, `H_kv = 2`, `patch_size = 4`)**
 
 | Scenario | `Lq -> Lk` | Pad (%) | `SDPA+Comp` (ms) ↓ | `Var Eager` (ms) ↓ | vs Comp ↑ | `SDPA Eager` (ms) ↓ | vs Eager ↑ | `Var+Comp` (ms) ↓ | TFLOP/s ↑ | VRAM (`V` / `B`, MB) ↓ |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -173,18 +167,29 @@
 | `384x384 (B=4)` | 0.0% | 40.849 | **38.832** | 1.05x | 50.583 | 43.384 | 1.17x | 103.0 | **574.1** / 591.7 / 584.5 (-2%) |
 
 <p align="center">
-  <img src="assets/bench_vision.png" alt="2D Vision Self2D, SRA2D, and 3-Stage Hierarchical Encoder latency and VRAM on Tesla T4" width="90%">
+  <img src="Assets/bench_vision.png" alt="2D Vision Self2D, SRA2D, and 3-Stage Hierarchical Encoder latency and VRAM comparison on Tesla T4" width="85%">
 </p>
 
-**Result analysis:** With `0.0%` padding (`attn_mask = None` on the baseline), `VarlenVisionSelfAttention2D` outperforms compiled `SDPA` across every resolution from `128x128` to `768x768` (**1.13x–1.66x** vs compiled `SDPA`, **1.25x–2.12x** vs eager `SDPA`, reaching **9.44 TFLOP/s**) with **13–19%** lower VRAM. On standalone `VarlenVisionSRAAttention2D`, eager execution achieves **1.26x–1.53x** speedup over eager `SDPA` (**0.99x–1.53x** vs compiled `SDPA`) and **10–16%** VRAM savings. Across the full 3-stage `VarlenHierarchicalVisionEncoder`, computing `RoPE2D` tables once per stage and combining them with `torch.compile` over surrounding `LayerNorm`, `MLP`, and `PatchMerging` layers beats compiled `SDPA` on every tested resolution (**1.02x–1.07x**, **1.17x–1.20x** vs eager) with **~2%** lower peak VRAM — even before variable-resolution padding savings take effect.
+- **2D vision summary:** `VarlenVisionSelfAttention2D` delivers **1.13x–1.66x** speedup over compiled `SDPA` (up to **9.44 TFLOP/s**) with **13–19%** lower VRAM. `VarlenVisionSRAAttention2D` reaches **1.26x–1.53x** vs eager `SDPA` (**0.99x–1.53x** vs compiled) with **10–16%** VRAM savings, and the 3-stage encoder achieves **1.02x–1.07x** vs compiled `SDPA` (**1.17x–1.20x** vs eager, up to **1,285.4 img/s**) with **~2%** lower VRAM.
 
 ---
 
-## Getting started
+## Performance analysis and limitations
+
+- **Hardware, dtype, and shape scope:** All measurements target NVIDIA Tesla T4 (`SM75`, `15 GB`) in `FP16` with `head_dim = 64` and `bias = False`. Results on newer GPU architectures, `BF16`/`FP32`, or other head dimensions are not benchmarked here.
+- **Zero-padding lower bound:** Every table uses `0.0%` padding (`attn_mask = None` on `SDPA*`). These figures measure baseline runtime without variable-length padding overhead; variable-length batches are not included in the tables above.
+- **1D training scaling trade-off:** As total tokens rise from `B = 4, MaxLen = 512` to `B = 16, MaxLen = 2048`, 1D causal Self-Attention `Fwd+Bwd` speedup over compiled `SDPA` narrows from **1.57x** to **1.00x**, while peak VRAM savings widen from **12%** to **22%**. Compute throughput peaks at **6.66 TFLOP/s** (`Fwd+Bwd`), **8.01 TFLOP/s** (`Fwd`), and **9.00 TFLOP/s** (Cross-Attention `Fwd+Bwd`).
+- **Large-KV decode bandwidth drop:** Cold-L2 `L_q = 1` paged decode peaks at **193.8 GB/s** (`B = 32, MaxK = 1024, TotalLk = 32768`) and **191.8 GB/s** (`B = 64, MaxK = 1024, TotalLk = 65536`), then drops to **60.2–72.4 GB/s** at `TotalLk >= 131072`. In that regime, speedup over compiled `SDPA` narrows from **4.62x–13.48x** down to **1.58x–1.88x**.
+- **2D eager vs compiled crossover:** On `VarlenVisionSRAAttention2D`, eager mode trails compiled `SDPA` slightly at `SR4 192x256 (B=12)` (`7.253 ms` vs `7.181 ms`, `0.99x`), whereas `Var+Comp` improves it to **7.107 ms** (`1.01x`). At `SR4 128x128 (B=16)` and `SR2 128x128 (B=16)`, eager mode outperforms `Var+Comp` (`2.201 ms` vs `2.963 ms`, and `3.643 ms` vs `4.998 ms`).
+- **Full-encoder VRAM margin:** In the 3-stage `VarlenHierarchicalVisionEncoder`, attention accounts for a smaller share of total footprint than in standalone layers, so peak VRAM savings settle at **~2%** (`282.3–574.1 MB` vs `288.4–586.8 MB`).
+
+---
+
+## Installation and quick start
 
 ### Requirements
 
-- **GPU:** NVIDIA Turing (`SM75`) or newer CUDA GPU (tested on Tesla T4, CUDA `13.0`, PyTorch `2.14.1+cu130`).
+- **GPU:** NVIDIA Turing (`SM75`) or newer CUDA GPU (benchmarked on Tesla T4, CUDA `13.0`, PyTorch `2.14.1+cu130`).
 - **Software:** Python `3.10+`, PyTorch `2.0.0+` with CUDA, `ninja`, `wheel`, `setuptools`.
 
 ### Installation
@@ -196,149 +201,43 @@ pip install -r requirements.txt
 FORCE_REBUILD=1 pip install --no-deps --no-build-isolation -e .
 ```
 
-To also package a reusable wheel into `wheels/`:
+To build a reusable wheel in `wheels/`:
 
 ```bash
 FORCE_REBUILD=1 python setup.py build_ext --inplace
 FORCE_REBUILD=0 python -m pip wheel --no-deps --no-build-isolation -w wheels .
 ```
 
----
+### Minimal verification and benchmark reproduction
 
-## Usage
-
-### 1D Self-Attention, Cross-Attention, and Causal Decoder
-
-```python
-import torch
-from varlen_transformer import (
-    RoPE1D,
-    VarlenCausalDecoderAttention1D,
-    VarlenCrossAttention1D,
-    VarlenSelfAttention1D,
-)
-
-device, dtype = "cuda", torch.float16
-d_model, h_q, h_kv = 1024, 16, 4
-
-rope_1d = RoPE1D(head_dim=64, max_seq_len=2048, device=device)
-cu_seqlens = torch.tensor([0, 128, 640, 705], dtype=torch.int32, device=device)
-x = torch.randn((705, d_model), device=device, dtype=dtype, requires_grad=True)
-
-# 1) 1D Self-Attention (Causal or Encoder training)
-self_attn = VarlenSelfAttention1D(d_model, h_q, h_kv, is_causal=True).to(device=device, dtype=dtype)
-out_self = self_attn(x, cu_seqlens, max_seqlen=512, rope_1d=rope_1d)
-out_self.sum().backward()
-
-# 2) 1D Cross-Attention (Total_Lq != Total_Lk, configurable context_dim)
-cross_attn = VarlenCrossAttention1D(d_model, h_q, h_kv, context_dim=512).to(device=device, dtype=dtype)
-x_kv = torch.randn((320, 512), device=device, dtype=dtype, requires_grad=True)
-cu_k = torch.tensor([0, 100, 220, 320], dtype=torch.int32, device=device)
-out_cross = cross_attn(x.detach().requires_grad_(True), x_kv, cu_seqlens, cu_k, max_seqlen_q=512, max_seqlen_k=120)
-out_cross.sum().backward()
-
-# 3) 1D Causal Decoder (explicit .prefill and .decode with Paged KV Cache)
-decoder = VarlenCausalDecoderAttention1D(d_model, h_q, h_kv).to(device=device, dtype=dtype)
-with torch.no_grad():
-    prefill_out, kv_cache = decoder.prefill(x.detach(), cu_seqlens, max_seqlen=512, rope_1d=rope_1d)
-    x_step = torch.randn((3, d_model), device=device, dtype=dtype)
-    step_out = decoder.decode(x_step, kv_cache, rope_1d=rope_1d)
-```
-
-### 2D Z-Order Vision Attention and Hierarchical Encoder
-
-```python
-import torch
-from varlen_transformer import (
-    RoPE2D,
-    VarlenHierarchicalVisionEncoder,
-    VarlenVisionSRAAttention2D,
-    VarlenVisionSelfAttention2D,
-    pack_images_zorder,
-    unpack_tokens_zorder,
-)
-
-device, dtype = "cuda", torch.float16
-images = [
-    torch.randn((3, 64, 96), device=device, dtype=dtype),
-    torch.randn((3, 128, 128), device=device, dtype=dtype),
-    torch.randn((3, 192, 160), device=device, dtype=dtype),
-]
-
-encoder = VarlenHierarchicalVisionEncoder(
-    in_channels=3,
-    patch_size=4,
-    stage_dims=(128, 256, 512),
-    stage_depths=(2, 2, 2),
-    stage_num_heads_q=(2, 4, 8),
-    stage_num_heads_kv=(2, 2, 2),
-    stage_sr_ratios=(4, 2, 1),
-).to(device=device, dtype=dtype)
-
-batch = pack_images_zorder(images, patch_size=4, block_align=encoder.required_block_align, dtype=dtype)
-features, cu_out, coords_out = encoder.encode_batch(batch)
-feature_grids = unpack_tokens_zorder(features, batch, downsample_factor=encoder.downsample_factor, crop_valid=True)
-
-# Standalone 2D Self-Attention & Spatial-Reduction Attention
-rope_2d = RoPE2D(head_dim=64, device=device)
-tokens = torch.randn((batch.patches.shape[0], 256), device=device, dtype=dtype)
-self_2d = VarlenVisionSelfAttention2D(256, num_heads_q=4, num_heads_kv=2).to(device=device, dtype=dtype)
-sra_2d = VarlenVisionSRAAttention2D(256, num_heads_q=4, num_heads_kv=2, sr_ratio=4).to(device=device, dtype=dtype)
-
-out_self_2d = self_2d(tokens, batch.cu_seqlens, batch.coords, rope_2d, max_seqlen=batch.max_seqlen)
-out_sra_2d = sra_2d(tokens, batch.cu_seqlens, batch.coords, rope_2d, max_seqlen=batch.max_seqlen)
-```
-
-### Weight-matched Reference and SDPA Baselines
-
-Every `Varlen*` module shares identical `state_dict` keys with its `Ref*` (pure-PyTorch) and `SDPA*` (padded batched SDPA) counterparts:
-
-```python
-from varlen_transformer import RefVisionSRAAttention2D, SDPAVisionSRAAttention2D, VarlenVisionSRAAttention2D
-
-varlen_mod = VarlenVisionSRAAttention2D(256, num_heads_q=4, num_heads_kv=2, sr_ratio=4).cuda().half()
-ref_mod = RefVisionSRAAttention2D(256, num_heads_q=4, num_heads_kv=2, sr_ratio=4).cuda().half()
-sdpa_mod = SDPAVisionSRAAttention2D(256, num_heads_q=4, num_heads_kv=2, sr_ratio=4).cuda().half()
-
-ref_mod.load_state_dict(varlen_mod.state_dict())
-sdpa_mod.load_state_dict(varlen_mod.state_dict())
-```
-
----
-
-## Demo and verification
-
-Run the full 7-group correctness test suite or open the executed Colab notebook [benchmark/demo.ipynb](benchmark/demo.ipynb):
+Run the correctness suite, or inspect the executed notebook [benchmark/demo.ipynb](benchmark/demo.ipynb):
 
 ```bash
 python tests/test_correctness.py
 ```
 
-Reproduce the benchmark tables and plots:
+Reproduce the benchmark tables and plots in `Assets/`:
 
 ```bash
-python tests/bench_training.py --batch-sizes 4 8 16 --max-lens 512 1024 2048 --distributions fixed --save-plot assets/bench_1d_training.png
-python tests/bench_inference.py --batch-sizes 1 8 32 64 --max-lens 128 256 1024 2048 4096 --num-heads-q 32 --num-heads-kv 8 --distributions fixed --gen-steps 32 --save-plot assets/bench_1d_inference.png
-python tests/bench_vision.py --save-plot assets/bench_vision.png
+python tests/bench_training.py --batch-sizes 4 8 16 --max-lens 512 1024 2048 --distributions fixed --save-plot Assets/bench_1d_training.png
+python tests/bench_inference.py --batch-sizes 1 8 32 64 --max-lens 128 256 1024 2048 4096 --num-heads-q 32 --num-heads-kv 8 --distributions fixed --gen-steps 32 --save-plot Assets/bench_1d_inference.png
+python tests/bench_vision.py --save-plot Assets/bench_vision.png
 ```
 
----
+Minimal Python smoke call:
 
-## Project structure
+```python
+import torch
+from varlen_transformer import RoPE1D, VarlenSelfAttention1D
 
-```text
-Varlen-Attention/
-├── include/                  # C++/CUDA headers
-├── src/                      # CUDA kernels & PyTorch bindings
-├── varlen_transformer/       # Separated 1D, 2D Vision, RoPE1D/2D, KV cache & Ref/SDPA modules
-├── tests/                    # 7-group correctness tests & 1D/2D benchmarks
-├── benchmark/                # Colab notebook (demo.ipynb)
-├── assets/                   # Benchmark charts (bench_1d_training.png, bench_1d_inference.png, bench_vision.png)
-├── docs/images/              # Title SVG
-├── wheels/                   # Optional packaged wheel output directory
-├── setup.py
-├── requirements.txt
-└── LICENSE                   # Apache License 2.0
+device, dtype = "cuda", torch.float16
+rope_1d = RoPE1D(head_dim=64, max_seq_len=2048, device=device)
+cu_seqlens = torch.tensor([0, 128, 640, 705], dtype=torch.int32, device=device)
+x = torch.randn((705, 1024), device=device, dtype=dtype, requires_grad=True)
+
+attn = VarlenSelfAttention1D(1024, 16, 4, is_causal=True).to(device=device, dtype=dtype)
+out = attn(x, cu_seqlens, max_seqlen=512, rope_1d=rope_1d)
+out.sum().backward()
 ```
 
 ---
