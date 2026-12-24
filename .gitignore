@@ -31,3 +31,10 @@ design.md
 .gemini/
 DESIGN.md
 PLAN.md
+plan.md
+env.json
+DONE.json
+Wheels/*.whl
+Wheels/.built_commit
+.env
+.env.*
